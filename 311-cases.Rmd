@@ -162,4 +162,42 @@ ggplot(cases_clean, aes(x = year, y = hours_to_close)) +
   # Apply a clean graph theme
   theme_minimal()
 ```{r}
+# Histogram of closure times
+hist(cases_clean$hours_to_close,
+     main = "Distribution of 311 Closure Times",
+     xlab = "Hours to Close",
+     col = "lightblue",
+     breaks = 50)
+
+# Log transformation to reduce right skewness
+cases_clean$log_hours_to_close <- log1p(cases_clean$hours_to_close)
+
+# Histogram of log-transformed closure times
+hist(cases_clean$log_hours_to_close,
+     main = "Distribution of Log Closure Times",
+     xlab = "Log(1 + Hours to Close)",
+     col = "lightblue",
+     breaks = 50)
+```
+```{r}
+library(dplyr)
+
+# Count cases by neighborhood
+sort(table(cases_clean$analysis_neighborhood),
+     decreasing = TRUE)[1:15]
+
+# Calculate closure times by neighborhood
+neighborhood_summary <- cases_clean %>%
+  filter(!is.na(analysis_neighborhood)) %>%
+  group_by(analysis_neighborhood) %>%
+  summarise(
+    cases = n(),
+    median_hours = median(hours_to_close),
+    mean_hours = mean(hours_to_close),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(median_hours))
+
+print(neighborhood_summary, n = Inf)
+```
 
