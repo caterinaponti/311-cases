@@ -430,6 +430,38 @@ qqnorm(residuals(fit_raw),  main = "Raw hours");        qqline(residuals(fit_raw
 qqnorm(residuals(fit_full), main = "log(1 + hours)");   qqline(residuals(fit_full))
 par(mfrow = c(1, 1))
 ```
+#### Why a log model?
+```{r}
+# The extreme cases driving RMSE
+sort(test$hours_to_close, decreasing = TRUE)[1:5]
+
+# Robust comparison on the hours scale
+mae  <- function(y, p) mean(abs(y - p))
+medae <- function(y, p) median(abs(y - p))
+
+data.frame(
+  model  = c("Baseline (train median)", "Raw-hours OLS", "Log model"),
+  MAE    = c(mae(test$hours_to_close, median(train$hours_to_close)),
+             mae(test$hours_to_close, pred_raw),
+             mae(test$hours_to_close, pred_hours)),
+  MedAE  = c(medae(test$hours_to_close, median(train$hours_to_close)),
+             medae(test$hours_to_close, pred_raw),
+             medae(test$hours_to_close, pred_hours))
+)
+
+# Error in "orders of magnitude": |log(pred+1) - log(actual+1)|
+y_t  <- test$hours_to_close
+e_base <- abs(log1p(median(train$hours_to_close)) - log1p(y_t))
+e_log  <- abs(pred_log - log1p(y_t))
+e_raw  <- abs(log1p(pmax(pred_raw, 0)) - log1p(y_t))
+
+data.frame(
+  model = c("Baseline (train median)", "Raw-hours OLS", "Log model"),
+  median_abs_log_error = c(median(e_base), median(e_raw), median(e_log)),
+  within_factor_2 = c(mean(e_base < log(2)), mean(e_raw < log(2)), mean(e_log < log(2)))
+)
+```
+Fitting raw hours by least squares performed worse than predicting the median (test MedAE 287 vs. 21 hours), because a few very long cases dominate the mean. The log(1 + hours) model avoids this. On the hours scale it is about equal to the baseline (MAE 367 vs. 385, MedAE 21.8 vs. 20.6), so we evaluate it on the log scale, where it explains about 43% of the variation.
 
 ## Variable Transformation
 ```{r}
