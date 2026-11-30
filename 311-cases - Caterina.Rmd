@@ -10,6 +10,7 @@ output: html_document
 # install.packages("glmnet", repos='http://cran.us.r-project.org')
 # install.packages("ISLR", repos='http://cran.us.r-project.org')
 # install.packages(c("sandwich", "lmtest"))
+# install.packages("sp")
 
 knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
 library(jsonlite)
@@ -27,7 +28,7 @@ library(lmtest)
 ## Load and Clean Data
 
 ```{r load-data}
-# 311 cases only. (The evictions dataset and install.packages() were removed:
+# 311 cases only. The evictions dataset and install.packages() were removed:
 # install.packages() should be run once in the console, not inside a knitted file.)
 url <- "https://data.sfgov.org/resource/vw6y-z8j6.json?$limit=5000"
 
@@ -761,6 +762,36 @@ Coefficients %>%
   arrange(desc(abs(Lasso)))
 
 ```
+```{r}
+# Train and test fit for OLS, Ridge, Lasso and Elastic net
+# (all fit on the training data, evaluated on train and on test)
+
+sst_train <- sum((y_train - mean(y_train))^2)
+
+fit_stats <- function(pred_train, pred_test) {
+  c(Train_MSE  = mean((y_train - pred_train)^2),
+    Train_R2   = 1 - sum((y_train - pred_train)^2) / sst_train,
+    Test_MSPE  = mean((y_test - pred_test)^2),
+    Test_R2    = 1 - mean((y_test - pred_test)^2) / mspe_baseline)
+}
+
+fit_table <- rbind(
+  OLS         = fit_stats(fitted(fit_full), predict(fit_full, newdata = test)),
+  Ridge       = fit_stats(predict(ridge.model.train, s = best.lambda.ridge, newx = x_train),
+                          predict(ridge.model.train, s = best.lambda.ridge, newx = x_test)),
+  Lasso       = fit_stats(predict(lasso.model.train, s = best.lambda.lasso, newx = x_train),
+                          predict(lasso.model.train, s = best.lambda.lasso, newx = x_test)),
+  Elastic.Net = fit_stats(predict(EN.model.train, s = best.lambda.EN, newx = x_train),
+                          predict(EN.model.train, s = best.lambda.EN, newx = x_test))
+)
+
+fit_table <- data.frame(fit_table,
+                        Predictors = c(ncol(x_train),
+                                       as.numeric(n_kept[1, c("Ridge", "Lasso", "Elastic.Net")])))
+round(fit_table, 3)
+```
+
+
 
 Regularization helps only slightly. Lasso is best, with about 1.5% lower MSPE than OLS. That matches what we expected, since OLS barely overfit (train R² 0.430 vs. test R² 0.426).
 
@@ -798,7 +829,7 @@ summary(fit_sel)$adj.r.squared
 mspe_sel <- mean((test_sel$log_hours - predict(fit_sel, newdata = test_sel))^2)
 
 data.frame(
-  model = c("OLS (all 105)", "Lasso (83, shrunken)", "OLS refit on lasso 83"),
+  model = c("OLS (all 105)", "Lasso (83, shrunken)", "OLS refit on lasso 87"),
   test_mspe = c(mspe_log, mspe.lasso, mspe_sel)
 )
 ```
@@ -809,14 +840,14 @@ data.frame(
 library(faraway)   # for halfnorm()
 
 n <- nrow(train_sel)
-p <- length(coef(fit_sel))   # 83 predictors + intercept
+p <- length(coef(fit_sel))   # 87 predictors + intercept
 c(n = n, p = p)
 
 obs <- rownames(train_sel)   # case labels for the half-normal plots
 
 ```
 
-**Every diagnostic chunk uses fit_sel, which is the OLS model refit on the 83 predictors the lasso kept.**
+**Every diagnostic chunk uses fit_sel, which is the OLS model refit on the 87 predictors the lasso kept.**
 
 ##### Check the constant variance assumption for the errors.
 ```{r}
@@ -850,9 +881,9 @@ hist(residuals(fit_sel), breaks = 50, xlab = "Residuals",
 shapiro.test(residuals(fit_sel))   # valid for n <= 5000
 
 ```
-The Q-Q plot follows the line through the center but departs from it at the upper end, and the histogram is right-skewed, with most residuals slightly negative and a long right tail. Together with the Shapiro-Wilk test (W = 0.983, p < 2.2e-16), this shows the normality assumption is violated, mainly through a heavy right tail: some cases take much longer to close than the model predicts.
+The Q-Q plot follows the line through the center but departs from it at the upper end, and the histogram is right-skewed, with most residuals slightly negative and a long right tail. Together with the Shapiro-Wilk test (W = 0.98262, p-value < 2.2e-16), this shows the normality assumption is violated, mainly through a heavy right tail: some cases take much longer to close than the model predicts.
 
-The Shapiro-Wilk test rejects normality (W = 0.983, p < 2.2e-16), so the residuals are not exactly normal. Because W is close to 1 and n is large, the plots are needed to judge how serious the departure is.
+The Shapiro-Wilk test rejects normality (W = 0.98262, p-value < 2.2e-16), so the residuals are not exactly normal. Because W is close to 1 and n is large, the plots are needed to judge how serious the departure is.
 
 Coefficient inference: approximately valid with n ≈ 3,950, and robust standard errors cover the variance problem.
 
@@ -867,7 +898,7 @@ head(sort(hatv, decreasing = TRUE), 10)    # the 10 largest leverages
 halfnorm(hatv, nlab = 5, labs = obs, ylab = "Leverages")
 
 ```
-The leverages sum to p = 84, as expected. Using the 2p/n = 0.043 rule of thumb, 493 cases (12.5%) have high leverage, which is expected with a design of 83 dummy variables. Two cases (1357 and 1288) have leverage 0.52, much higher than all others, because they share a rare category that only these two cases belong to.
+The leverages sum to p = 85, as expected. Using the 2p/n = 0.044 rule of thumb, 453 cases (12.5%) have high leverage, which is expected with a design of 87 dummy variables. Two cases (1306 and 1240) have leverage 0.52, much higher than all others, because they share a rare category that only these two cases belong to.
 
 ##### Check for outliers.
 ```{r}
@@ -882,7 +913,7 @@ sum(abs(stud) > bonf)
 stud[abs(stud) > bonf]
 
 ```
-The studentized residuals range from -3.82 to 4.15, and none exceeds the Bonferroni-corrected critical value of 4.37 (α = 0.05, n = 3,951), so there are no outliers. The most extreme residual is on the slow side (4.15), consistent with the mild right skew seen in the normality check.
+The studentized residuals range from -3.85 to 4.29, and none exceeds the Bonferroni-corrected critical value of 4.37 (α = 0.05, n = 3,951), so there are no outliers. The most extreme residual is on the slow side (4.15), consistent with the mild right skew seen in the normality check.
 
 ##### Check for influential points.
 ```{r}
@@ -905,12 +936,12 @@ cmp <- cbind(full = coef(fit_sel), without = coef(fit_i))
 cmp <- cbind(cmp, change = cmp[, "without"] - cmp[, "full"])
 head(cmp[order(-abs(cmp[, "change"])), ], 10)
 ```
-The largest Cook's distance is 0.013 (case 4995), far below 1, so no single case is influential. Although 312 cases exceed the 4/n rule of thumb, this cutoff is loose when p = 84. Refitting without case 4995 left nearly all coefficients unchanged. The exceptions were the Muni Employee Feedback service and Muni Feedback Received Queue agency coefficients, which changed by about ±0.5 in opposite directions. Their sum was unchanged, which reflects near-collinearity between these two categories rather than an influential observation. 
+The largest Cook's distance is 0.018 (case 2272), far below 1, so no single case is influential. Although 285 cases exceed the 4/n rule of thumb, this cutoff is loose when p = 87. Refitting without case 2272 left nearly all coefficients unchanged. 
 
 ##### Check the structure of the relationship between the predictors and the response.
 ```{r}
 
-# All 83 predictors are 0/1 dummies, so added-variable and partial residual plots
+# All 87 predictors are 0/1 dummies, so added-variable and partial residual plots
 # for each predictor would only show two vertical stripes. Instead, look for
 # structure the model is MISSING, using variables that are not in it.
 d <- data.frame(res  = residuals(fit_sel),
@@ -927,7 +958,7 @@ for (v in c("hour", "lat", "long")) {
 }
 
 ```
-Residuals plotted against variables not in the model (hour of day, latitude, longitude) show no pattern, and adding them jointly explains none of the remaining variation (F = 0.052, p = 0.98), so there is no evidence of missing structure. Because all 83 predictors are 0/1 indicators, added-variable and partial residual plots were not informative.
+Residuals plotted against variables not in the model (hour of day, latitude, longitude) show no pattern, and adding them jointly explains none of the remaining variation (F = 0.052, p = 0.98), so there is no evidence of missing structure. Because all 87 predictors are 0/1 indicators, added-variable and partial residual plots were not informative.
 
 
 ## Final Model
@@ -982,6 +1013,42 @@ if (all(c("neighborhoodUnknown", "police_districtUnknown") %in% colnames(all_sel
   print(table(neighborhoodUnknown    = all_sel[["neighborhoodUnknown"]],
               police_districtUnknown = all_sel[["police_districtUnknown"]]))
 }
+```
+
+```{r}
+
+# 1. Clean term names (lm adds backticks around names with spaces)
+counts <- colSums(all_sel[, -1])   # cases per dummy column (distance columns will be sums of km, ignored below)
+
+plot_tab <- final_tab %>%
+  mutate(
+    term    = gsub("`", "", term),
+    n_cases = ifelse(grepl("^distance", term), NA, counts[term]),
+    mult    = exp(estimate),
+    lo      = exp(estimate - 1.96 * robust_se),
+    hi      = exp(estimate + 1.96 * robust_se)
+  )
+
+# 2. Keep terms with at least 20 cases, then the 10 largest effects
+top <- plot_tab %>%
+  filter(is.na(n_cases) | n_cases >= 20) %>%
+  arrange(desc(abs(estimate))) %>%
+  head(10) %>%
+  mutate(label = ifelse(is.na(n_cases), term, paste0(term, " (n=", n_cases, ")")),
+         label = sub("^(agency|service|neighborhood|police_district|source)", "\\1: ", label))
+
+# 3. Plot
+ggplot(top, aes(mult, reorder(label, mult))) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "grey40") +
+  geom_pointrange(aes(xmin = lo, xmax = hi), color = col_main) +
+  scale_x_log10(breaks = c(0.1, 0.25, 0.5, 1, 2, 5, 10, 25),
+                labels = c("0.1x", "0.25x", "0.5x", "1x", "2x", "5x", "10x", "25x")) +
+  labs(title = "Agency queues have the largest effects on closure time",
+       subtitle = "Times as long as the reference level, with 95% robust confidence intervals",
+       x = "Closure time relative to reference level (log scale)", y = NULL)
+
+ggsave("coef_plot.png", width = 9, height = 5.5, dpi = 200)
+
 ```
 
 
