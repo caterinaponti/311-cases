@@ -1212,4 +1212,24 @@ coef(lasso_cv, s = "lambda.min")[
 coef(lasso_cv, s = "lambda.1se")[
   c("distance_police", "distance_fire"), ]
 ```
+```{r}
+model7 <- lm(log_hours ~ neighborhood + service + agency +
+               distance_police + distance_fire +
+               source + time_of_day + weekday,
+             data = model_geo)
+
+summary(model7)
+```
+
+
+```{r}
+library(car)
+
+vif(model7)
+```
+```{r}
+library(car)
+
+vif(model7)
+```
 
