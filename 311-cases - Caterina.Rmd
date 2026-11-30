@@ -414,6 +414,182 @@ box_by(plot_df, "police_district",
 box_by(plot_df, "agency_responsible", title = "Closure time by agency")
 ```
 
+## Variable Transformation
+```{r}
+# Build the modeling data frame from cases_clean.
+# Response: log_hours = log(1 + hours_to_close). The raw outcome is very skewed.
+# Rare levels are lumped into "Other" and NA becomes "Unknown", so every
+# categorical variable is a clean factor with no missing values.
+
+lump_cat <- function(x, min = 20) {
+  x <- na_if(as.character(x), "")
+  x <- factor(x) %>% fct_lump_min(min = min, other_level = "Other")
+  fct_na_value_to_level(x, level = "Unknown")
+}
+
+model_df <- cases_clean %>%
+  transmute(
+    log_hours,
+    hours_to_close,
+    opened,                       # NEW
+    latitude  = lat,              # NEW
+    longitude = long,             # NEW
+    agency      = lump_cat(agency_responsible, 20),
+    service     = lump_cat(service_name, 20),
+    neighborhood = lump_cat(analysis_neighborhood, 20),
+    police_district = lump_cat(police_district, 20),
+    source      = lump_cat(source, 20),
+    time_of_day = cut(hour(opened), breaks = c(-1, 5, 11, 17, 23),
+                      labels = c("Night", "Morning", "Afternoon", "Evening")),
+    weekday     = factor(wday(opened, label = TRUE, abbr = TRUE), ordered = FALSE)
+  ) %>%
+  droplevels()
+# keep the rest of the chunk as it is
+
+# Quick check: levels per factor, and any NAs left?
+sapply(select(model_df, where(is.factor)), nlevels)
+colSums(is.na(model_df))
+
+# Set the reference level of each factor to its most common level
+# (makes coefficients easier to interpret and more stable)
+model_df <- model_df %>%
+  mutate(across(where(is.factor), ~ fct_infreq(.x)))
+
+```
+
+## ANOVA
+
+```{r}
+model1 <- lm(log_hours ~ neighborhood, data = model_df)
+model2 <- lm(log_hours ~ service, data = model_df)
+model3 <- lm(log_hours ~ neighborhood + service, data = model_df)
+model4 <- lm(log_hours ~ neighborhood + service + agency, data = model_df)
+model5 <- lm(log_hours ~ service + agency, data = model_df)
+
+comparison <- data.frame(
+  Model = c("Neighborhood", "Service", "Neighborhood + Service",
+            "Neighborhood + Service + Agency"),
+  R_squared = sapply(list(model1, model2, model3, model4),
+                     function(m) summary(m)$r.squared),
+  Adjusted_R_squared = sapply(list(model1, model2, model3, model4),
+                              function(m) summary(m)$adj.r.squared)
+)
+comparison
+
+anova(model2, model3)   # does neighborhood matter after service?
+anova(model3, model4)   # does agency add power?
+anova(model5, model4)   # does neighborhood matter after service + agency?
+
+```
+
+#### distance to police and fire stations
+```{r}
+library(geosphere)
+
+facilities <- fromJSON("https://data.sf.gov/resource/nc68-ngbr.json?$limit=5000")
+
+police_stations <- facilities %>%
+  filter(common_name %in% c("Central Station", "Ingleside Police Station",
+                            "Bayview Station", "Southern District Station",
+                            "Northern Station", "Tenderloin Station",
+                            "Taraval Station", "Richmond Station",
+                            "Mission Station", "Park Station")) %>%
+  select(common_name, longitude, latitude) %>%
+  mutate(across(c(longitude, latitude), as.numeric))
+
+fire_stations <- facilities %>%
+  filter(department_name == "Fire Department",
+         grepl("^Fire Station #[0-9]+", common_name),
+         city == "San Francisco",
+         !grepl("Bngl/Class/Office", common_name)) %>%
+  select(common_name, longitude, latitude) %>%
+  mutate(across(c(longitude, latitude), as.numeric))
+
+nrow(police_stations)    # should be 10
+nrow(fire_stations)      # check this looks like SF's ~45 stations
+
+# Keep cases with valid SF coordinates (drops missing and lat/long = 0)
+n_before <- nrow(model_df)
+model_df <- model_df %>%
+  filter(between(latitude, 37.70, 37.84),
+         between(longitude, -122.53, -122.35)) %>%
+  droplevels() %>%
+  mutate(across(where(is.factor), ~ fct_infreq(.x)))   # re-set reference levels
+c(before = n_before, after = nrow(model_df))
+
+# Distance (km) to the nearest police / fire station
+case_xy <- as.matrix(model_df[, c("longitude", "latitude")])
+nearest_km <- function(stations)
+  apply(distm(case_xy, as.matrix(stations[, c("longitude", "latitude")]),
+              fun = distHaversine), 1, min) / 1000
+
+model_df$distance_police <- nearest_km(police_stations)
+model_df$distance_fire   <- nearest_km(fire_stations)
+
+summary(model_df$distance_police)
+summary(model_df$distance_fire)
+
+```
+
+## Fit Model 
+```{r}
+set.seed(311)
+
+# 80/20 train/test split
+n         <- nrow(model_df)
+train_idx <- sample(seq_len(n), size = floor(0.8 * n))
+train     <- model_df[train_idx, ]
+test      <- model_df[-train_idx, ]
+
+# lm() fails on factor levels in test that were never seen in train.
+# Lumping makes that unlikely, but keep test rows whose levels exist in train.
+fcols <- names(select(train, where(is.factor)))
+ok <- Reduce(`&`, lapply(fcols, function(v) test[[v]] %in% unique(train[[v]])))
+test <- test[ok, ]
+c(n_train = nrow(train), n_test = nrow(test))
+
+# Initial full model (log scale response)
+fit_full <- lm(log_hours ~ agency + service + neighborhood + police_district +
+                 source + time_of_day + weekday + distance_police + distance_fire,
+               data = train)
+summary(fit_full)
+
+# Aliased (perfectly collinear) coefficients show up as NA in the summary
+sum(is.na(coef(fit_full)))
+names(which(is.na(coef(fit_full))))
+
+```
+
+R² of 0.43 means the predictors explain about 43% of the variation in log(1 + hours).
+Adjusted R² (0.415) is only 0.015 below R², so the model isn't badly overfit in-sample.
+105 coefficents.
+
+```{r}
+pred_log <- predict(fit_full, newdata = test)
+
+mspe_log      <- mean((test$log_hours - pred_log)^2)
+mspe_baseline <- mean((test$log_hours - mean(train$log_hours))^2)
+mse_train     <- mean(residuals(fit_full)^2)
+
+pred_hours <- expm1(pred_log)
+mspe_hours <- mean((test$hours_to_close - pred_hours)^2)
+
+data.frame(
+  metric = c("Train MSE (log)", "Test MSPE (log)", "Baseline MSPE (log)",
+             "Test MSPE (hours^2)", "Test RMSPE (hours)"),
+  value  = c(mse_train, mspe_log, mspe_baseline, mspe_hours, sqrt(mspe_hours))
+)
+
+# Out-of-sample R^2 on the log scale
+1 - mspe_log / mspe_baseline
+```
+
+Test MSPE (2.61) is far below the baseline (4.55), so the predictors explain about 43% of the variation in log closure time on unseen data. The model beats the baseline. 
+There is almost no overfitting. The in-sample R² was 0.430 and the test R² is 0.426. The 105 coefficients are well supported by about 3,950 training rows.
+Test error is lower than train error (2.61 vs. 2.82). That's a quirk of this particular split. A test set of roughly 990 rows is noisy, and it happened to contain slightly easier cases. It doesn't mean the model is better on new data than on training data. This is also why I'd compare ridge, lasso and elastic net with cross-validation as well as this single split.
+
+The hours-scale numbers are not usable as a main metric. An RMSPE of about 1,785 hours (roughly 74 days) comes from a handful of extremely slow cases that dominate the squared error on the raw scale. Stick to the log-scale MSPE for comparing models.
+
 ### Log Transformation
 ```{r}
 fit_raw  <- lm(hours_to_close ~ agency + service + neighborhood + police_district +
@@ -463,113 +639,12 @@ data.frame(
 ```
 Fitting raw hours by least squares performed worse than predicting the median (test MedAE 287 vs. 21 hours), because a few very long cases dominate the mean. The log(1 + hours) model avoids this. On the hours scale it is about equal to the baseline (MAE 367 vs. 385, MedAE 21.8 vs. 20.6), so we evaluate it on the log scale, where it explains about 43% of the variation.
 
-## Variable Transformation
-```{r}
-# Build the modeling data frame from cases_clean.
-# Response: log_hours = log(1 + hours_to_close). The raw outcome is very skewed.
-# Rare levels are lumped into "Other" and NA becomes "Unknown", so every
-# categorical variable is a clean factor with no missing values.
-
-lump_cat <- function(x, min = 20) {
-  x <- na_if(as.character(x), "")
-  x <- factor(x) %>% fct_lump_min(min = min, other_level = "Other")
-  fct_na_value_to_level(x, level = "Unknown")
-}
-
-model_df <- cases_clean %>%
-  transmute(
-    log_hours,
-    hours_to_close,
-    agency      = lump_cat(agency_responsible, 20),
-    service     = lump_cat(service_name, 20),
-    neighborhood = lump_cat(analysis_neighborhood, 20),
-    police_district = lump_cat(police_district, 20),
-    source      = lump_cat(source, 20),
-    # time features from the open timestamp
-    time_of_day = cut(hour(opened), breaks = c(-1, 5, 11, 17, 23),
-                      labels = c("Night", "Morning", "Afternoon", "Evening")),
-    weekday     = factor(wday(opened, label = TRUE, abbr = TRUE),
-                         ordered = FALSE)
-  ) %>%
-  droplevels()
-
-# Quick check: levels per factor, and any NAs left?
-sapply(select(model_df, where(is.factor)), nlevels)
-colSums(is.na(model_df))
-
-# Set the reference level of each factor to its most common level
-# (makes coefficients easier to interpret and more stable)
-model_df <- model_df %>%
-  mutate(across(where(is.factor), ~ fct_infreq(.x)))
-
-```
-
-## Fit Model 
-```{r}
-set.seed(311)
-
-# 80/20 train/test split
-n         <- nrow(model_df)
-train_idx <- sample(seq_len(n), size = floor(0.8 * n))
-train     <- model_df[train_idx, ]
-test      <- model_df[-train_idx, ]
-
-# lm() fails on factor levels in test that were never seen in train.
-# Lumping makes that unlikely, but keep test rows whose levels exist in train.
-fcols <- names(select(train, where(is.factor)))
-ok <- Reduce(`&`, lapply(fcols, function(v) test[[v]] %in% unique(train[[v]])))
-test <- test[ok, ]
-c(n_train = nrow(train), n_test = nrow(test))
-
-# Initial full model (log scale response)
-fit_full <- lm(log_hours ~ agency + service + neighborhood + police_district +
-                 source + time_of_day + weekday,
-               data = train)
-summary(fit_full)
-
-# Aliased (perfectly collinear) coefficients show up as NA in the summary
-sum(is.na(coef(fit_full)))
-names(which(is.na(coef(fit_full))))
-
-```
-
-R² of 0.43 means the predictors explain about 43% of the variation in log(1 + hours).
-Adjusted R² (0.415) is only 0.015 below R², so the model isn't badly overfit in-sample.
-105 coefficents.
-
-```{r}
-pred_log <- predict(fit_full, newdata = test)
-
-mspe_log      <- mean((test$log_hours - pred_log)^2)
-mspe_baseline <- mean((test$log_hours - mean(train$log_hours))^2)
-mse_train     <- mean(residuals(fit_full)^2)
-
-pred_hours <- expm1(pred_log)
-mspe_hours <- mean((test$hours_to_close - pred_hours)^2)
-
-data.frame(
-  metric = c("Train MSE (log)", "Test MSPE (log)", "Baseline MSPE (log)",
-             "Test MSPE (hours^2)", "Test RMSPE (hours)"),
-  value  = c(mse_train, mspe_log, mspe_baseline, mspe_hours, sqrt(mspe_hours))
-)
-
-# Out-of-sample R^2 on the log scale
-1 - mspe_log / mspe_baseline
-```
-
-Test MSPE (2.61) is far below the baseline (4.55), so the predictors explain about 43% of the variation in log closure time on unseen data. The model beats the baseline. 
-There is almost no overfitting. The in-sample R² was 0.430 and the test R² is 0.426. The 105 coefficients are well supported by about 3,950 training rows.
-Test error is lower than train error (2.61 vs. 2.82). That's a quirk of this particular split. A test set of roughly 990 rows is noisy, and it happened to contain slightly easier cases. It doesn't mean the model is better on new data than on training data. This is also why I'd compare ridge, lasso and elastic net with cross-validation as well as this single split.
-
-The hours-scale numbers are not usable as a main metric. An RMSPE of about 1,785 hours (roughly 74 days) comes from a handful of extremely slow cases that dominate the squared error on the raw scale. Stick to the log-scale MSPE for comparing models.
-
 
 ## Variable Selection 
 
 ```{r}
-
 form <- log_hours ~ agency + service + neighborhood + police_district +
-  source + time_of_day + weekday
+  source + time_of_day + weekday + distance_police + distance_fire
 
 all_df <- rbind(train, test)
 x_all  <- model.matrix(form, data = all_df)[, -1]
@@ -839,10 +914,9 @@ The largest Cook's distance is 0.013 (case 4995), far below 1, so no single case
 # for each predictor would only show two vertical stripes. Instead, look for
 # structure the model is MISSING, using variables that are not in it.
 d <- data.frame(res  = residuals(fit_sel),
-                hour = hour(cases_clean$opened[train_idx]),
-                lat  = cases_clean$lat[train_idx],
-                long = cases_clean$long[train_idx]) %>%
-  filter(!is.na(lat), !is.na(long), lat != 0, long != 0)
+                hour = hour(train$opened),
+                lat  = train$latitude,
+                long = train$longitude)
 
 par(mfrow = c(1, 3))
 for (v in c("hour", "lat", "long")) {
@@ -851,10 +925,6 @@ for (v in c("hour", "lat", "long")) {
   lines(lowess(d[[v]], d$res), col = "blue", lwd = 2)
   abline(h = 0, col = "red")
 }
-par(mfrow = c(1, 1))
-
-# Quick numeric check: does adding them explain anything?
-anova(lm(res ~ 1, data = d), lm(res ~ hour + lat + long, data = d))
 
 ```
 Residuals plotted against variables not in the model (hour of day, latitude, longitude) show no pattern, and adding them jointly explains none of the remaining variation (F = 0.052, p = 0.98), so there is no evidence of missing structure. Because all 83 predictors are 0/1 indicators, added-variable and partial residual plots were not informative.
