@@ -1161,4 +1161,55 @@ dim(model_geo)
 summary(model_geo$distance_police)
 summary(model_geo$distance_fire)
 ```
+```{r}
+model2 <- update(model, . ~ . + police_distance + fire_distance)
+
+summary(model2)
+```
+```{r}
+ls()
+```
+```{r}
+names(model_geo)
+```
+```{r}
+library(ggplot2)
+
+ggplot(model_geo, aes(x = distance_police, y = log_hours)) +
+  geom_point(alpha = 0.2, color = "steelblue") +
+  geom_smooth(method = "lm", color = "red") +
+  labs(title = "Distance to Police Station vs. Closure Time",
+       x = "Distance to Nearest Police Station (km)",
+       y = "Log Closure Time") +
+  theme_minimal()
+```
+```{r}
+library(glmnet)
+
+x <- model.matrix(log_hours ~ neighborhood + service + agency +
+                    distance_police + distance_fire,
+                  data = model_geo)[, -1]
+
+y <- model_geo$log_hours
+```
+```{r}
+set.seed(123)
+
+lasso_cv <- cv.glmnet(x, y, alpha = 1, nfolds = 10)
+
+lasso_cv$lambda.min
+lasso_cv$lambda.1se
+
+plot(lasso_cv)
+```
+
+```{r}
+coef(lasso_cv, s = "lambda.min")[
+  c("distance_police", "distance_fire"), ]
+```
+
+```{r}
+coef(lasso_cv, s = "lambda.1se")[
+  c("distance_police", "distance_fire"), ]
+```
 
