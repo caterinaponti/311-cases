@@ -420,6 +420,17 @@ box_by(plot_df, "police_district",
 box_by(plot_df, "agency_responsible", title = "Closure time by agency")
 ```
 
+```{r}
+# Same plot as before, with a custom color scale. Boxes are colored by median closure time.
+low_col  <- "#9CC3E6"   # fast services (light blue)
+high_col <- "#F26419"   # slow services (orange, like the bridge on your slides)
+
+box_by(plot_df, "service_name", min_n = 20, top_n = 20,
+       title = "Closure time by service type") +
+  scale_fill_gradient(low = low_col, high = high_col, trans = "log10", guide = "none")
+
+```
+
 ## Variable Transformation
 ```{r}
 # Build the modeling data frame from cases_clean.
