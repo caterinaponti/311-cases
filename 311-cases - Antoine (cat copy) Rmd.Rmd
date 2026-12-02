@@ -1232,4 +1232,159 @@ library(car)
 
 vif(model7)
 ```
+```{r}
+r_squared <- function(actual, predicted) {
+  1 - sum((actual - predicted)^2) /
+      sum((actual - mean(actual))^2)
+}
+```
+
+```{r}
+mse <- c(2.806678, 2.808340, 2.791769, 2.791753)
+
+r2 <- 1 - mse / mean((y_test - mean(y_test))^2)
+
+data.frame(
+  Model = c("OLS", "Ridge", "LASSO", "Elastic Net"),
+  MSE = mse,
+  R_squared = r2
+)
+```
+
+```{r}
+mse <- c(2.806678, 2.808340, 2.791769, 2.791753)
+
+y <- model_geo$log_hours
+
+r2 <- 1 - mse / mean((y - mean(y))^2)
+
+data.frame(
+  Model = c("OLS", "Ridge", "LASSO", "Elastic Net"),
+  MSE = mse,
+  R_squared = r2
+)
+```
+```{r}
+library(glmnet)
+
+x <- model.matrix(log_hours ~ neighborhood + service + agency +
+                    distance_police + distance_fire +
+                    source + time_of_day + weekday,
+                  data = model_geo)[, -1]
+
+y <- model_geo$log_hours
+
+set.seed(123)
+foldid <- sample(rep(1:10, length.out = length(y)))
+
+# OLS
+ols_pred <- numeric(length(y))
+
+for (i in 1:10) {
+  fit <- lm.fit(cbind(1, x[foldid != i, ]), y[foldid != i])
+  ols_pred[foldid == i] <- 
+    cbind(1, x[foldid == i, ]) %*% fit$coefficients
+}
+
+mspe_ols <- mean((y - ols_pred)^2)
+
+# Ridge
+ridge_cv <- cv.glmnet(x, y, alpha = 0, foldid = foldid)
+mspe_ridge <- min(ridge_cv$cvm)
+
+# LASSO
+lasso_cv <- cv.glmnet(x, y, alpha = 1, foldid = foldid)
+mspe_lasso <- min(lasso_cv$cvm)
+
+# Elastic Net
+elastic_cv <- cv.glmnet(x, y, alpha = 0.5, foldid = foldid)
+mspe_elastic <- min(elastic_cv$cvm)
+
+# Comparison table
+data.frame(
+  Model = c("OLS", "Ridge", "LASSO", "Elastic Net"),
+  MSPE = c(mspe_ols, mspe_ridge, mspe_lasso, mspe_elastic),
+  Lambda = c(0, ridge_cv$lambda.min,
+             lasso_cv$lambda.min, elastic_cv$lambda.min)
+)
+```
+```{r}
+library(ggplot2)
+library(sandwich)
+library(lmtest)
+library(dplyr)
+
+robust_results <- coeftest(
+  model7,
+  vcov. = vcovHC(model7, type = "HC3")
+)
+
+agency_results <- data.frame(
+  term = rownames(robust_results),
+  estimate = robust_results[, 1],
+  SE = robust_results[, 2],
+  p_value = robust_results[, 4]
+)
+
+agency_results <- agency_results %>%
+  filter(grepl("^agency", term)) %>%
+  filter(is.finite(SE)) %>%
+  slice_max(abs(estimate), n = 10, with_ties = FALSE) %>%
+  mutate(
+    Agency = sub("^agency", "", term),
+    ratio = exp(estimate),
+    lower = exp(estimate - 1.96 * SE),
+    upper = exp(estimate + 1.96 * SE)
+  )
+
+ggplot(agency_results,
+       aes(x = ratio, y = reorder(Agency, ratio))) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_segment(
+    aes(x = lower, xend = upper,
+        yend = reorder(Agency, ratio)),
+    linewidth = 0.8,
+    color = "black"
+  ) +
+  geom_point(aes(color = ratio > 1), size = 4) +
+  scale_color_manual(values = c("steelblue", "firebrick")) +
+  scale_x_log10() +
+  labs(
+    title = "Agency and Closure Time",
+    subtitle = "95% HC3 robust confidence intervals",
+    x = "Estimated ratio of closure hours + 1 (log scale)",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(legend.position = "none")
+```
+
+```{r}
+library(ggplot2)
+library(dplyr)
+library(broom)
+
+agency_results <- tidy(model7) %>%
+  filter(grepl("^agency", term)) %>%
+  filter(!is.na(estimate)) %>%
+  slice_max(abs(estimate), n = 10, with_ties = FALSE) %>%
+  mutate(
+    Agency = sub("^agency", "", term),
+    ratio = exp(estimate)
+  )
+
+ggplot(agency_results,
+       aes(x = ratio, y = reorder(Agency, ratio))) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_point(aes(color = ratio > 1), size = 4) +
+  scale_color_manual(values = c("steelblue", "firebrick")) +
+  scale_x_log10() +
+  labs(
+    title = "Agency and Closure Time",
+    x = "Estimated closure time ratio (log scale)",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(legend.position = "none")
+```
 
