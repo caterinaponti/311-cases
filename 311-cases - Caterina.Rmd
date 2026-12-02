@@ -32,7 +32,12 @@ library(lmtest)
 # install.packages() should be run once in the console, not inside a knitted file.)
 url <- "https://data.sfgov.org/resource/vw6y-z8j6.json?$limit=5000"
 
-df <- fromJSON(url)
+if (file.exists("311_raw.rds")) {
+  df <- readRDS("311_raw.rds")      # same 5,000 rows on every knit
+} else {
+  df <- fromJSON(url)
+  saveRDS(df, "311_raw.rds")
+}
 
 # View(df)   # keep View() out of the knitted file, run it in the console instead
 names(df)
@@ -585,12 +590,6 @@ data.frame(
 1 - mspe_log / mspe_baseline
 ```
 
-Test MSPE (2.61) is far below the baseline (4.55), so the predictors explain about 43% of the variation in log closure time on unseen data. The model beats the baseline. 
-There is almost no overfitting. The in-sample R² was 0.430 and the test R² is 0.426. The 105 coefficients are well supported by about 3,950 training rows.
-Test error is lower than train error (2.61 vs. 2.82). That's a quirk of this particular split. A test set of roughly 990 rows is noisy, and it happened to contain slightly easier cases. It doesn't mean the model is better on new data than on training data. This is also why I'd compare ridge, lasso and elastic net with cross-validation as well as this single split.
-
-The hours-scale numbers are not usable as a main metric. An RMSPE of about 1,785 hours (roughly 74 days) comes from a handful of extremely slow cases that dominate the squared error on the raw scale. Stick to the log-scale MSPE for comparing models.
-
 ### Log Transformation
 ```{r}
 fit_raw  <- lm(hours_to_close ~ agency + service + neighborhood + police_district +
@@ -638,9 +637,6 @@ data.frame(
   within_factor_2 = c(mean(e_base < log(2)), mean(e_raw < log(2)), mean(e_log < log(2)))
 )
 ```
-Fitting raw hours by least squares performed worse than predicting the median (test MedAE 287 vs. 21 hours), because a few very long cases dominate the mean. The log(1 + hours) model avoids this. On the hours scale it is about equal to the baseline (MAE 367 vs. 385, MedAE 21.8 vs. 20.6), so we evaluate it on the log scale, where it explains about 43% of the variation.
-
-
 ## Variable Selection 
 
 ```{r}
@@ -743,25 +739,31 @@ sum(Coef.EN[-1] != 0)
 
 Comparison of the three models Let’s compare the coefficients of each of these three models and the MSPE of each.
 ```{r}
-Coefficients <- data.frame(Ridge = Coef.Ridge, Lasso = Coef.Lasso,
-                           Elastic.Net = Coef.EN)
+# Coefficients from the models fit on the TRAINING data at the CV-chosen lambda
+Coef.Ridge.tr <- as.matrix(coef(ridge.model.train, s = best.lambda.ridge))[, 1]
+Coef.Lasso.tr <- as.matrix(coef(lasso.model.train, s = best.lambda.lasso))[, 1]
+Coef.EN.tr    <- as.matrix(coef(EN.model.train,    s = best.lambda.EN))[, 1]
+
+Coefficients <- data.frame(Ridge = Coef.Ridge.tr, Lasso = Coef.Lasso.tr,
+                           Elastic.Net = Coef.EN.tr)
 
 MSPE <- data.frame(OLS = mspe_log, Ridge = mspe.ridge,
                    Lasso = mspe.lasso, Elastic.Net = mspe.EN)
 
-n_kept <- data.frame(Ridge = sum(Coef.Ridge[-1] != 0),
-                     Lasso = sum(Coef.Lasso[-1] != 0),
-                     Elastic.Net = sum(Coef.EN[-1] != 0))
+n_kept <- data.frame(Ridge = sum(Coef.Ridge.tr[-1] != 0),
+                     Lasso = sum(Coef.Lasso.tr[-1] != 0),
+                     Elastic.Net = sum(Coef.EN.tr[-1] != 0))
 
 MSPE
 n_kept
 
-# Predictors kept by the lasso, largest effects first
+# Predictors kept by the lasso (training fit), largest effects first
 Coefficients %>%
   filter(Lasso != 0) %>%
   arrange(desc(abs(Lasso)))
 
 ```
+
 ```{r}
 # Train and test fit for OLS, Ridge, Lasso and Elastic net
 # (all fit on the training data, evaluated on train and on test)
@@ -793,25 +795,33 @@ round(fit_table, 3)
 
 
 
-Regularization helps only slightly. Lasso is best, with about 1.5% lower MSPE than OLS. That matches what we expected, since OLS barely overfit (train R² 0.430 vs. test R² 0.426).
+Regularization helps only slightly. Lasso is best, with about 0.5% lower MSPE than OLS (2.792 vs. 2.807). Elastic net ties it, and ridge is essentially the same as OLS (2.808). That matches what we expected, since OLS barely overfit (train R² 0.425 vs. test R² 0.425).
 
 ```{r}
-# Predictors kept / dropped by the lasso fit on the TRAINING data only
-# (so the test set plays no role in choosing the predictors)
-b_train  <- as.matrix(coef(lasso.model.train, s = best.lambda.lasso))[, 1]
-selected <- names(b_train)[-1][b_train[-1] != 0]
-dropped  <- names(b_train)[-1][b_train[-1] == 0]
-length(selected); length(dropped)
-
-# Which dummy levels were dropped?
+# Inspect Dropped
+vars_all <- c("agency", "service", "neighborhood", "police_district", "source",
+              "time_of_day", "weekday", "distance_police", "distance_fire")
+var_of <- function(nm) vars_all[sapply(nm, function(z) which(startsWith(z, vars_all))[1])]
+data.frame(
+  variable = vars_all,
+  columns  = sapply(vars_all, function(v) sum(var_of(colnames(x_train)) == v)),
+  dropped  = sapply(vars_all, function(v) sum(var_of(dropped) == v)),
+  row.names = NULL
+)
 dropped
 
+# 13 neighborhood variables dropped
+# 4 service (Encampments, Abandoned Vehicle, MUNI Feedback, Muni Employee Feedback)
+# 3 police district (Bayview, Central, Park)
+# 3 weekeday (Thu, Fri, Sun)
+# 0 for agency, source, time_of_day, distance_police, distance_fire
+
 ```
-Geography went the most. Most of the dropped columns are neighborhood levels (13 of the 20 shown, including big ones like Tenderloin, Bayview and Excelsior) and police districts (4). That is the kind of redundancy to expect, since neighborhoods and police districts overlap heavily. When two variables carry the same information, the lasso keeps whichever dummies are most useful and zeroes out the rest, and which ones survive is partly arbitrary.
+Geography went the most. Most of the dropped columns are neighborhood levels (13 of the 23 shown, including big ones like Tenderloin, Financial District/South Beach and Excelsior) and police districts (3). That is the kind of redundancy to expect, since neighborhoods and police districts overlap heavily. When two variables carry the same information, the lasso keeps whichever dummies are most useful and zeroes out the rest, and which ones survive is partly arbitrary.
 
-Agency and service stayed. Only one service level (Sewer Issues) was dropped, and no agency or time-of-day levels appeared in the list. So who handles the request and what kind of request it is drives closure time much more than where it happened or when it was opened.
+Agency and service stayed. Only four service levels (Encampments, Abandoned Vehicle, MUNI Feedback and Muni Employee Feedback) were dropped, and no agency, source, time-of-day or distance columns appeared in the list. So who handles the request and what kind of request it is drives closure time much more than where it happened or when it was opened.
 
-Weekday barely matters. Only Wednesday was dropped, so a few weekdays carry a small signal.
+Weekday barely matters. Three of the six weekday dummies (Thursday, Friday and Sunday) were dropped, so the days that remain carry only a small signal.
 
 ```{r}
 # Data frames with only the selected dummy columns
@@ -829,7 +839,9 @@ summary(fit_sel)$adj.r.squared
 mspe_sel <- mean((test_sel$log_hours - predict(fit_sel, newdata = test_sel))^2)
 
 data.frame(
-  model = c("OLS (all 105)", "Lasso (83, shrunken)", "OLS refit on lasso 87"),
+  model = c(paste0("OLS (all ", ncol(x_train), ")"),
+            paste0("Lasso (", length(selected), ", shrunken)"),
+            paste0("OLS refit on lasso ", length(selected))),
   test_mspe = c(mspe_log, mspe.lasso, mspe_sel)
 )
 ```
@@ -840,14 +852,14 @@ data.frame(
 library(faraway)   # for halfnorm()
 
 n <- nrow(train_sel)
-p <- length(coef(fit_sel))   # 87 predictors + intercept
+p <- length(coef(fit_sel))   # selected predictors + intercept   
 c(n = n, p = p)
 
 obs <- rownames(train_sel)   # case labels for the half-normal plots
 
 ```
 
-**Every diagnostic chunk uses fit_sel, which is the OLS model refit on the 87 predictors the lasso kept.**
+**Every diagnostic chunk uses fit_sel, which is the OLS model refit on the 84 predictors the lasso kept.**
 
 ##### Check the constant variance assumption for the errors.
 ```{r}
@@ -867,7 +879,7 @@ summary(lm(sqrt(abs(residuals(fit_sel))) ~ fitted(fit_sel)))
 ```
 
 Direction: the slope is positive. Cases the model predicts to be slow have more unpredictable residuals than cases it predicts to be fast.
-Regressing the square root of the absolute residuals on the fitted values gave a significant positive slope (t = 19.04, p < 2e-16), so the constant variance assumption is violated: the error spread increases as the fitted values increase. The effect is modest (R² = 0.084). 
+Regressing the square root of the absolute residuals on the fitted values gave a significant positive slope (t = 18.44, p < 2e-16), so the constant variance assumption is violated: the error spread increases as the fitted values increase. The effect is modest (R² = 0.08107). 
 Closure times have a floor near zero, so quickly closed cases (low fitted values) can't have large errors. Slow cases can be off in either direction, and some are very slow. The log transform already removed most of the heteroscedasticity. What remains is this floor effect.
 
 ##### Check the normality assumption.
@@ -898,7 +910,7 @@ head(sort(hatv, decreasing = TRUE), 10)    # the 10 largest leverages
 halfnorm(hatv, nlab = 5, labs = obs, ylab = "Leverages")
 
 ```
-The leverages sum to p = 85, as expected. Using the 2p/n = 0.044 rule of thumb, 453 cases (12.5%) have high leverage, which is expected with a design of 87 dummy variables. Two cases (1306 and 1240) have leverage 0.52, much higher than all others, because they share a rare category that only these two cases belong to.
+The leverages sum to p = 85, as expected. Using the 2p/n = 0.044 rule of thumb, 453 cases (11.7%) have high leverage, which is expected with a design of 84 dummy variables. Four cases have much higher leverage than all others, and they come in two pairs with identical values: 1306 and 1240 (0.52), and 517 and 3396 (0.50). 
 
 ##### Check for outliers.
 ```{r}
@@ -936,12 +948,12 @@ cmp <- cbind(full = coef(fit_sel), without = coef(fit_i))
 cmp <- cbind(cmp, change = cmp[, "without"] - cmp[, "full"])
 head(cmp[order(-abs(cmp[, "change"])), ], 10)
 ```
-The largest Cook's distance is 0.018 (case 2272), far below 1, so no single case is influential. Although 285 cases exceed the 4/n rule of thumb, this cutoff is loose when p = 87. Refitting without case 2272 left nearly all coefficients unchanged. 
+The largest Cook's distance is 0.018 (case 2272), far below 1, so no single case is influential. Although 285 cases exceed the 4/n rule of thumb, this cutoff is loose when p = 85. Refitting without case 2272 left nearly all coefficients unchanged, with one exception: police_districtUnknown moved from -1.36 to -2.51. The next largest change is only -0.07 (serviceGeneral Request - MTA).
 
 ##### Check the structure of the relationship between the predictors and the response.
 ```{r}
 
-# All 87 predictors are 0/1 dummies, so added-variable and partial residual plots
+# All 85 predictors are 0/1 dummies, so added-variable and partial residual plots
 # for each predictor would only show two vertical stripes. Instead, look for
 # structure the model is MISSING, using variables that are not in it.
 d <- data.frame(res  = residuals(fit_sel),
@@ -958,7 +970,7 @@ for (v in c("hour", "lat", "long")) {
 }
 
 ```
-Residuals plotted against variables not in the model (hour of day, latitude, longitude) show no pattern, and adding them jointly explains none of the remaining variation (F = 0.052, p = 0.98), so there is no evidence of missing structure. Because all 87 predictors are 0/1 indicators, added-variable and partial residual plots were not informative.
+Residuals plotted against variables not in the model (hour of day, latitude, longitude) show no pattern, and adding them jointly explains none of the remaining variation (F = 0.052, p = 0.98), so there is no evidence of missing structure. 
 
 
 ## Final Model
@@ -1054,8 +1066,9 @@ ggsave("coef_plot.png", width = 9, height = 5.5, dpi = 200)
 
 
 **Interpretation**
-The final model fits the full 4,939 cases with R² = 0.431 (adjusted 0.422) and residual SE 1.67.
+The final model fits the full 4,823 cases with R² = 0.428 (adjusted 0.418) and residual SE 1.66.
 
 Every estimate is relative to the most common level of its factor, on the log(1 + hours) scale. A coefficient b means closure takes about e^b times as long, so 3.06 is about 21 times as long.
 
-**What drives closure time.** Responsible agency and service type drive closure time. The largest effects are agency work queues: cases routed to the US Postal Service Maintenance Queue, Clear Channel - Transit Queue and PUC Sewer Ops took roughly 14 to 21 times as long as the reference agency, while PUC - Water - G and Parking Enforcement Review Queue cases closed in about 7% of the reference time. Among services, Sidewalk or Curb (about 12×), Tree Maintenance (about 7×) and Graffiti (about 3×) were slower than the reference service. Location and time of day carried little information once agency and service were known. The large Unknown-location coefficients reflect a small number of cases with missing location data and should not be interpreted individually.
+**What drives closure time.** **Responsible agency and service type**  drive closure time. The largest effects are agency work queues: cases routed to the MUNI Work Queue (about 44×, 41 cases), US Postal Service Maintenance Queue (about 21×, 27 cases), PUC Sewer Ops (about 20×, 82 cases), Clear Channel - Transit Queue (about 18×, 68 cases) and DPT SignShop Queue (about 12×, 72 cases) took far longer than the reference agency, while PUC - Water - G (18 cases) and Parking Enforcement Review Queue (45 cases) closed in about 12% and 13% of the reference time. Among services, Sidewalk or Curb (about 12×, 45 cases) and Tree Maintenance (about 7.5×, 98 cases) were slower than the reference service. Location and time of day carried little information once agency and service were known. The largest coefficient overall, sourceUnknown (about 266×), rests on only 2 cases with a missing source and should not be interpreted on its own.
+

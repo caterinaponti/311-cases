@@ -1,0 +1,1243 @@
+---
+title: "311-cases-final-project"
+author: "Caterina Ponti"
+date: "2026-11-12"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+
+# install.packages("glmnet", repos='http://cran.us.r-project.org')
+# install.packages("ISLR", repos='http://cran.us.r-project.org')
+# install.packages(c("sandwich", "lmtest"))
+# install.packages("sp")
+# install.packages(c("geosphere", "faraway", "car"))
+
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+library(jsonlite)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(lubridate)
+library(forcats)
+library(glmnet, quietly = TRUE)
+library(sandwich)
+library(lmtest)
+library(geosphere)
+library(faraway)    # halfnorm()
+library(stringr)
+library(scales)
+# car is called as car::vif() / car::Anova() so it does not mask dplyr
+```
+
+
+## 1. Question, Data and Overview
+
+**Question.** Which factors are associated with how long an SF 311 service request takes to close?
+
+**Data.** (1) DataSF *311 Cases* (dataset `vw6y-z8j6`, https://data.sfgov.org), the first 5,000 records returned by the API. (2) DataSF *City Facilities* (dataset `nc68-ngbr`), used to locate police and fire stations and compute each case's distance to the nearest one. The first download of each dataset is saved (`311_raw.rds`, `facilities_raw.rds`) so every knit uses identical data.
+
+**What interests us.** *(Write 1-2 sentences in your own words: for example, why equal and timely city service matters to residents.)*
+
+**Prediction or explanatory?** Explanatory. We want to know which factors are associated with slow or fast closure, and by how much. We still report held-out error as a robustness check that the effects are not just noise.
+
+**Methods.** Linear regression on log(1 + hours to close); group F-tests (ANOVA) for neighborhood, service and agency; ridge, lasso and elastic net regression for variable selection; residual diagnostics; HC3 robust standard errors for the final model.
+
+**Challenges.**
+
+- *Transformation:* closure time is extremely right-skewed, so we model log(1 + hours).
+- *Variable selection:* the categorical predictors (agency, service, neighborhood, police district) create about a hundred dummy variables, many with few cases.
+- *Overlap:* each service is handled mostly by one agency, so those two sets of coefficients are hard to separate.
+- *Unstructured data:* the free-text request type was explored with word clouds but is represented in the model by the service category.
+- *Censoring:* only closed cases are observed, so very slow cases still open are missing.
+
+**Hypotheses before modeling.** Location, request type and time of day each affect closure time, with request type (which agency and service handle it) likely strongest. Season could not be tested if the records cover only a short period (see the date range below).
+
+## 2. Analysis
+
+### Load and Clean Data
+
+```{r load-data}
+# 311 cases only. The evictions dataset and install.packages() were removed:
+# install.packages() should be run once in the console, not inside a knitted file.)
+url <- "https://data.sfgov.org/resource/vw6y-z8j6.json?$limit=5000"
+
+if (file.exists("311_raw.rds")) {
+  df <- readRDS("311_raw.rds")      # same 5,000 rows on every knit
+} else {
+  df <- fromJSON(url)
+  saveRDS(df, "311_raw.rds")
+}
+
+# View(df)   # keep View() out of the knitted file, run it in the console instead
+names(df)
+```
+
+```{r hours-to-close}
+# Hours to close
+cases <- df %>%
+  # nested columns (e.g. "point") come in as data frames and break later steps
+  select(-where(is.data.frame)) %>%
+  mutate(
+    opened = as.POSIXct(requested_datetime,
+                        format = "%Y-%m-%dT%H:%M:%OS"),
+    closed = as.POSIXct(closed_date,
+                        format = "%Y-%m-%dT%H:%M:%OS"),
+    hours_to_close = as.numeric(
+      difftime(closed, opened, units = "hours")
+    ),
+    lat  = as.numeric(lat),    # JSON delivers these as text
+    long = as.numeric(long)
+  )
+
+summary(cases$hours_to_close)
+```
+
+```{r cleaning}
+# DATA CLEANING: Remove invalid closure times
+# We found 9 cases with negative closure times (closed before opened).
+# Remove these observations because closure time cannot be negative.
+# Also remove cases with missing closure times.
+# Keep the original dataset unchanged by creating a cleaned dataset.
+
+# (cases_clean must be created BEFORE we compute anything on it)
+cases_clean <- cases[
+  !is.na(cases$hours_to_close) &
+  cases$hours_to_close >= 0,
+]
+
+# Verify that no negative closure times remain
+sum(cases_clean$hours_to_close < 0)
+
+# Check the number of observations remaining after cleaning
+nrow(cases_clean)
+
+# DESCRIPTIVE STATISTICS: Outcome variable (Y)
+# Calculate the mean, median, standard deviation,
+# minimum, maximum, and quartiles of closure time.
+
+summary(cases_clean$hours_to_close)
+sd(cases_clean$hours_to_close, na.rm = TRUE)
+
+# Date range of the data (tells us whether season is usable, and whether
+# we are looking at one year or several)
+range(cases_clean$opened)
+```
+
+```{r minutes}
+# Use minutes to close a request as output instead?
+# Minutes vs hours is only a change of units (x60). It does not change the
+# shape of the distribution, the model fit, or which predictors matter.
+# It only changes how coefficients are read ("minutes" vs "hours").
+# Minutes are only useful if a large share of cases close within an hour.
+
+cases_clean <- cases_clean %>%
+  mutate(
+    minutes_to_close = hours_to_close * 60,
+    log_hours = log1p(hours_to_close)    # log(1 + hours): handles zeros, tames skew
+  )
+
+mean(cases_clean$hours_to_close < 1)     # share closed in under 1 hour
+mean(cases_clean$hours_to_close < 24)    # share closed in under 1 day
+quantile(cases_clean$hours_to_close, c(.05, .25, .5, .75, .9, .95, .99))
+```
+
+#### Missing Values
+
+```{r missing}
+is_missing <- function(x) {
+  if (is.character(x)) is.na(x) | x == "" else is.na(x)
+}
+
+cases_model <- cases_clean %>%
+  select(any_of(c(
+    "hours_to_close", "log_hours", "opened",
+    "agency_responsible", "agency_c",
+    "service_name", "service_subtype",
+    "analysis_neighborhood", "neighborhood_c",
+    "police_district", "supervisor_district",
+    "source", "lat", "long"
+  )))
+
+# Which columns actually made it into cases_model?
+names(cases_model)
+
+# Missing values per column
+missing_model <- data.frame(
+  variable    = names(cases_model),
+  type        = sapply(cases_model, function(x) class(x)[1]),
+  n_missing   = sapply(cases_model, function(x) sum(is_missing(x))),
+  pct_missing = round(100 * sapply(cases_model, function(x) mean(is_missing(x))), 1),
+  n_unique    = sapply(cases_model, n_distinct),
+  row.names   = NULL
+) %>%
+  arrange(desc(n_missing))
+
+missing_model
+
+# How many rows survive if we drop every row with any missing value?
+nrow(cases_model)
+nrow(na.omit(cases_model))
+```
+
+```{r categorical}
+# Categorical variables in cases_model: how many levels, which levels,
+# and which are too sparse to estimate in a regression.
+
+# Treat blank strings as missing so they are visible in the counts
+cases_model <- cases_model %>%
+  mutate(across(where(is.character), ~ na_if(.x, "")))
+
+is_cat <- function(x) is.character(x) || is.factor(x)
+
+# 1. How many distinct values does each categorical column have?
+cat_summary <- cases_model %>%
+  select(where(is_cat)) %>%
+  summarise(across(everything(), ~ n_distinct(.x, na.rm = TRUE))) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "n_unique") %>%
+  arrange(n_unique)
+cat_summary
+
+# 2. For columns with a manageable number of levels, list levels and counts
+small_cats <- cat_summary %>% filter(n_unique <= 30) %>% pull(variable)
+
+for (v in small_cats) {
+  cat("\n====", v, "====\n")
+  print(sort(table(cases_model[[v]], useNA = "ifany"), decreasing = TRUE))
+}
+
+# 3. Sparse levels (fewer than 10 cases) and dummy-column cost per variable
+sparse_check <- lapply(cat_summary$variable, function(v) {
+  tab <- table(cases_model[[v]])
+  data.frame(
+    variable        = v,
+    n_levels        = length(tab),
+    dummy_columns   = length(tab) - 1,          # k - 1 parameters in a regression
+    levels_under_10 = sum(tab < 10),
+    pct_in_top5     = round(100 * sum(sort(tab, decreasing = TRUE)[1:min(5, length(tab))]) / sum(tab), 1)
+  )
+}) %>%
+  bind_rows() %>%
+  arrange(desc(dummy_columns))
+sparse_check
+```
+
+
+
+```{r collapse-example}
+# Keep levels with at least 20 cases, lump the rest into "Other"
+cases_clean <- cases_clean %>%
+  mutate(
+    neighborhood_c = fct_lump_min(factor(analysis_neighborhood), min = 20,
+                                  other_level = "Other"),
+    agency_c       = fct_lump_min(factor(agency_responsible), min = 20,
+                                  other_level = "Other")
+  )
+table(cases_clean$neighborhood_c)
+table(cases_clean$agency_c)
+```
+
+## Exploratory Data Analysis
+
+```{r outcome-plots, echo=FALSE}
+# Outcome variable: show me hours
+par(mfrow = c(1, 2))
+hist(cases_clean$hours_to_close, breaks = 50, col = "steelblue", border = "white",
+     main = "Hours to close (raw)", xlab = "Hours")
+hist(cases_clean$log_hours, breaks = 40, col = "steelblue", border = "white",
+     main = "log(1 + hours)", xlab = "log(1 + hours)")
+par(mfrow = c(1, 1))
+
+# Zoomed view of the raw scale: first 7 days only
+cases_clean %>%
+  filter(hours_to_close <= 24 * 7) %>%
+  ggplot(aes(hours_to_close)) +
+  geom_histogram(binwidth = 6, fill = "steelblue", color = "white") +
+  labs(x = "Hours to close (cases closed within 7 days)", y = "Cases")
+```
+
+```{r plot-setup, include=FALSE}
+# Run this chunk first: shared theme, axis labels, and the plotting data.
+# Uses cases_model (needs: opened, hours_to_close, log_hours, police_district,
+# analysis_neighborhood, lat, long). Swap in cases_clean if any are missing.
+
+library(scales)
+
+# hours + 1 lets us use a log axis even when a case closes in 0 hours
+plot_df <- cases_model %>% mutate(h1 = hours_to_close + 1)
+
+# Readable axis: ticks in hours / days / weeks instead of log numbers
+hrs_at     <- c(0, 1, 6, 24, 72, 168, 720)
+hrs_labels <- c("0", "1 hr", "6 hrs", "1 day", "3 days", "1 week", "1 month")
+x_hours <- scale_x_log10(breaks = hrs_at + 1, labels = hrs_labels)
+y_hours <- scale_y_log10(breaks = hrs_at + 1, labels = hrs_labels)
+
+theme_311 <- theme_minimal(base_size = 13) +
+  theme(
+    plot.title.position = "plot",
+    plot.title      = element_text(face = "bold", size = 15),
+    plot.subtitle   = element_text(color = "grey35"),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    legend.position = "bottom",
+    strip.text      = element_text(face = "bold")
+  )
+theme_set(theme_311)
+
+col_main <- "#2C7FB8"
+```
+
+#### Outcome distribution
+
+```{r outcome-plots2, fig.width=8, fig.height=4.5}
+share_1h  <- mean(plot_df$hours_to_close < 1)
+share_24h <- mean(plot_df$hours_to_close < 24)
+med_h     <- median(plot_df$hours_to_close)
+
+ggplot(plot_df, aes(h1)) +
+  geom_histogram(bins = 45, fill = col_main, color = "white", linewidth = .2) +
+  geom_vline(xintercept = med_h + 1, linetype = "dashed", color = "grey25") +
+  annotate("text", x = med_h + 1, y = Inf, vjust = 1.8, hjust = -0.1, size = 3.8,
+           label = paste0("Median: ", round(med_h, 1), " hrs")) +
+  x_hours +
+  labs(title = "Most 311 cases close within a day or two",
+       subtitle = paste0(percent(share_1h, .1), " close within 1 hour; ",
+                         percent(share_24h, .1), " within 24 hours"),
+       x = "Time to close (log scale)", y = "Number of cases")
+```
+
+#### Time series
+
+```{r time-series, fig.width=10, fig.height=7}
+# Monthly median closure time per police district, one panel per district.
+# The grey line is the citywide median so each district can be compared to it.
+# Months with fewer than 5 cases are dropped (too noisy).
+
+ts_district <- plot_df %>%
+  filter(!is.na(police_district)) %>%
+  mutate(open_month = floor_date(opened, "month")) %>%
+  group_by(open_month, police_district) %>%
+  summarise(med = median(h1), n = n(), .groups = "drop") %>%
+  filter(n >= 5)
+
+ts_city <- plot_df %>%
+  mutate(open_month = floor_date(opened, "month")) %>%
+  group_by(open_month) %>%
+  summarise(med = median(h1), .groups = "drop")
+
+ggplot(ts_district, aes(open_month, med)) +
+  geom_line(data = ts_city, color = "grey70", linewidth = 1) +
+  geom_line(color = col_main, linewidth = .9) +
+  geom_point(aes(size = n), color = col_main, alpha = .7) +
+  facet_wrap(~ police_district) +
+  y_hours +
+  scale_size_continuous(range = c(1, 4)) +
+  labs(title = "Median closure time over time, by police district",
+       subtitle = "Blue: district median. Grey: citywide median. Point size = cases that month.",
+       x = NULL, y = "Median time to close", size = "Cases")
+```
+
+```{r weekly-volume, fig.width=9, fig.height=3.5}
+plot_df %>%
+  count(week = floor_date(opened, "week")) %>%
+  ggplot(aes(week, n)) +
+  geom_area(fill = col_main, alpha = .25) +
+  geom_line(color = col_main, linewidth = .9) +
+  labs(title = "Weekly case volume", x = NULL, y = "Cases opened")
+```
+
+```{r censoring-check, fig.width=9, fig.height=4}
+# Do closure times fall at the end of the range? (open cases were dropped,
+# so recent cases only appear if they closed quickly)
+plot_df %>%
+  group_by(open_month = floor_date(opened, "month")) %>%
+  summarise(Median = median(h1),
+            `90th percentile` = quantile(h1, .9),
+            n = n(), .groups = "drop") %>%
+  filter(n >= 5) %>%
+  pivot_longer(c(Median, `90th percentile`)) %>%
+  ggplot(aes(open_month, value, color = name)) +
+  geom_line(linewidth = 1) + geom_point(size = 2) +
+  y_hours +
+  scale_color_manual(values = c(Median = col_main, `90th percentile` = "#D95F0E")) +
+  labs(title = "Censoring check: does closure time drop in the latest months?",
+       subtitle = "A sharp fall at the right edge means recent slow cases are still open (and missing)",
+       x = "Month opened", y = "Time to close", color = NULL)
+```
+
+#### Map
+
+```{r map, fig.width=7, fig.height=7}
+geo <- plot_df %>%
+  filter(!is.na(lat), !is.na(long), lat != 0, long != 0) %>%
+  arrange(h1)   # draw the slowest cases last so they stay visible
+
+ggplot(geo, aes(long, lat, color = h1)) +
+  geom_point(alpha = .75, size = 1.8) +
+  scale_color_viridis_c(option = "plasma", direction = -1, trans = "log10",
+                        breaks = hrs_at[-1] + 1, labels = hrs_labels[-1],
+                        name = "Time to close") +
+  coord_quickmap() +
+  labs(title = "Where are the slow cases?",
+       subtitle = "Each point is one closed 311 case") +
+  theme_void(base_size = 13) +
+  theme(plot.title = element_text(face = "bold", size = 15),
+        plot.subtitle = element_text(color = "grey35"),
+        legend.position = "bottom",
+        legend.key.width = unit(1.6, "cm"))
+```
+
+```{r map-district, fig.width=7, fig.height=7}
+geo %>% filter(!is.na(police_district)) %>%
+  ggplot(aes(long, lat, color = police_district)) +
+  geom_point(alpha = .8, size = 1.8) +
+  scale_color_viridis_d(option = "turbo", name = NULL) +
+  coord_quickmap() +
+  guides(color = guide_legend(nrow = 2, override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "Cases by police district") +
+  theme_void(base_size = 13) +
+  theme(plot.title = element_text(face = "bold", size = 15),
+        legend.position = "bottom")
+```
+
+#### Closure time by group (one reusable function)
+
+```{r box-fn}
+# Horizontal boxplots ordered by median, box color = group median,
+# n in each label, dashed line = overall median, groups with < min_n cases hidden.
+box_by <- function(data, var, min_n = 10, top_n = 20, title = NULL) {
+  d <- data %>%
+    filter(!is.na(.data[[var]])) %>%
+    group_by(grp = as.character(.data[[var]])) %>%
+    mutate(n = n()) %>%
+    ungroup() %>%
+    filter(n >= min_n)
+
+  keep <- d %>% count(grp, sort = TRUE) %>% slice_head(n = top_n) %>% pull(grp)
+
+  d <- d %>%
+    filter(grp %in% keep) %>%
+    mutate(lab = paste0(stringr::str_trunc(grp, 35), "  (n=", n, ")"),
+           lab = fct_reorder(lab, h1, median)) %>%
+    group_by(lab) %>% mutate(med = median(h1)) %>% ungroup()
+
+  ggplot(d, aes(h1, lab, fill = med)) +
+    geom_boxplot(outlier.size = .8, outlier.alpha = .3, linewidth = .4, alpha = .9) +
+    geom_vline(xintercept = median(d$h1), linetype = "dashed", color = "grey30") +
+    scale_x_log10(breaks = hrs_at + 1, labels = hrs_labels) +
+    scale_fill_viridis_c(option = "mako", direction = -1, trans = "log10", guide = "none") +
+    labs(title = title,
+         subtitle = paste0("Groups with at least ", min_n,
+                           " cases. Dashed line = overall median."),
+         x = "Time to close (log scale)", y = NULL)
+}
+```
+
+```{r box-neighborhood, fig.width=9, fig.height=8}
+box_by(plot_df, "analysis_neighborhood", min_n = 10, top_n = 25,
+       title = "Closure time by neighborhood")
+```
+#### Responsible Agency 
+	
+The agency responsible for fulfilling or otherwise addressing the service request.
+```{r box-district, fig.width=9, fig.height=5}
+box_by(plot_df, "police_district",
+       title = "Closure time by police district")
+```
+
+```{r box-agency, fig.width=9, fig.height=5}
+# Same function works for any categorical variable, e.g.:
+box_by(plot_df, "agency_responsible", title = "Closure time by agency")
+```
+
+## Variable Transformation
+```{r}
+# Build the modeling data frame from cases_clean.
+# Response: log_hours = log(1 + hours_to_close). The raw outcome is very skewed.
+# Rare levels are lumped into "Other" and NA becomes "Unknown", so every
+# categorical variable is a clean factor with no missing values.
+
+lump_cat <- function(x, min = 20) {
+  x <- na_if(as.character(x), "")
+  x <- factor(x) %>% fct_lump_min(min = min, other_level = "Other")
+  fct_na_value_to_level(x, level = "Unknown")
+}
+
+model_df <- cases_clean %>%
+  transmute(
+    log_hours,
+    hours_to_close,
+    opened,                       # NEW
+    latitude  = lat,              # NEW
+    longitude = long,             # NEW
+    agency      = lump_cat(agency_responsible, 20),
+    service     = lump_cat(service_name, 20),
+    neighborhood = lump_cat(analysis_neighborhood, 20),
+    police_district = lump_cat(police_district, 20),
+    source      = lump_cat(source, 20),
+    time_of_day = cut(hour(opened), breaks = c(-1, 5, 11, 17, 23),
+                      labels = c("Night", "Morning", "Afternoon", "Evening")),
+    weekday     = factor(wday(opened, label = TRUE, abbr = TRUE), ordered = FALSE)
+  ) %>%
+  droplevels()
+
+# Quick check: levels per factor, and any NAs left?
+sapply(select(model_df, where(is.factor)), nlevels)
+colSums(is.na(model_df))
+
+# Set the reference level of each factor to its most common level
+# (makes coefficients easier to interpret and more stable)
+model_df <- model_df %>%
+  mutate(across(where(is.factor), ~ fct_infreq(.x)))
+
+```
+
+## ANOVA
+
+```{r}
+model1 <- lm(log_hours ~ neighborhood, data = model_df)
+model2 <- lm(log_hours ~ service, data = model_df)
+model3 <- lm(log_hours ~ neighborhood + service, data = model_df)
+model4 <- lm(log_hours ~ neighborhood + service + agency, data = model_df)
+model5 <- lm(log_hours ~ service + agency, data = model_df)
+
+comparison <- data.frame(
+  Model = c("Neighborhood", "Service", "Neighborhood + Service",
+            "Neighborhood + Service + Agency"),
+  R_squared = sapply(list(model1, model2, model3, model4),
+                     function(m) summary(m)$r.squared),
+  Adjusted_R_squared = sapply(list(model1, model2, model3, model4),
+                              function(m) summary(m)$adj.r.squared)
+)
+comparison
+
+anova(model2, model3)   # does neighborhood matter after service?
+anova(model3, model4)   # does agency add power?
+anova(model5, model4)   # does neighborhood matter after service + agency?
+
+```
+
+#### distance to police and fire stations
+```{r}
+library(geosphere)
+
+if (file.exists("facilities_raw.rds")) {
+  facilities <- readRDS("facilities_raw.rds")
+} else {
+  facilities <- fromJSON("https://data.sf.gov/resource/nc68-ngbr.json?$limit=5000")
+  saveRDS(facilities, "facilities_raw.rds")
+}
+
+police_stations <- facilities %>%
+  filter(common_name %in% c("Central Station", "Ingleside Police Station",
+                            "Bayview Station", "Southern District Station",
+                            "Northern Station", "Tenderloin Station",
+                            "Taraval Station", "Richmond Station",
+                            "Mission Station", "Park Station")) %>%
+  select(common_name, longitude, latitude) %>%
+  mutate(across(c(longitude, latitude), as.numeric))
+
+fire_stations <- facilities %>%
+  filter(department_name == "Fire Department",
+         grepl("^Fire Station #[0-9]+", common_name),
+         city == "San Francisco",
+         !grepl("Bngl/Class/Office", common_name)) %>%
+  select(common_name, longitude, latitude) %>%
+  mutate(across(c(longitude, latitude), as.numeric))
+
+nrow(police_stations)    # should be 10
+nrow(fire_stations)      # check this looks like SF's ~45 stations
+
+# Keep cases with valid SF coordinates (drops missing and lat/long = 0)
+n_before <- nrow(model_df)
+model_df <- model_df %>%
+  filter(between(latitude, 37.70, 37.84),
+         between(longitude, -122.53, -122.35)) %>%
+  droplevels() %>%
+  mutate(across(where(is.factor), ~ fct_infreq(.x)))   # re-set reference levels
+c(before = n_before, after = nrow(model_df))
+
+# Distance (km) to the nearest police / fire station
+case_xy <- as.matrix(model_df[, c("longitude", "latitude")])
+nearest_km <- function(stations)
+  apply(distm(case_xy, as.matrix(stations[, c("longitude", "latitude")]),
+              fun = distHaversine), 1, min) / 1000
+
+model_df$distance_police <- nearest_km(police_stations)
+model_df$distance_fire   <- nearest_km(fire_stations)
+
+summary(model_df$distance_police)
+summary(model_df$distance_fire)
+
+```
+
+## Fit Model 
+```{r}
+set.seed(311)
+
+# 80/20 train/test split
+n         <- nrow(model_df)
+train_idx <- sample(seq_len(n), size = floor(0.8 * n))
+train     <- model_df[train_idx, ]
+test      <- model_df[-train_idx, ]
+
+# lm() fails on factor levels in test that were never seen in train.
+# Lumping makes that unlikely, but keep test rows whose levels exist in train.
+fcols <- names(select(train, where(is.factor)))
+ok <- Reduce(`&`, lapply(fcols, function(v) test[[v]] %in% unique(train[[v]])))
+test <- test[ok, ]
+c(n_train = nrow(train), n_test = nrow(test))
+
+# Initial full model (log scale response)
+fit_full <- lm(log_hours ~ agency + service + neighborhood + police_district +
+                 source + time_of_day + weekday + distance_police + distance_fire,
+               data = train)
+summary(fit_full)
+
+# Aliased (perfectly collinear) coefficients show up as NA in the summary
+sum(is.na(coef(fit_full)))
+names(which(is.na(coef(fit_full))))
+
+```
+
+The full model has `r length(coef(fit_full)) - 1` coefficients and is fit on `r nrow(train)` training cases. Its R² is `r round(summary(fit_full)$r.squared, 3)` (adjusted `r round(summary(fit_full)$adj.r.squared, 3)`), so the predictors explain about `r round(100 * summary(fit_full)$r.squared)`% of the variation in log(1 + hours). The small gap between R² and adjusted R² suggests the model is not badly overfit in-sample.
+
+```{r}
+pred_log <- predict(fit_full, newdata = test)
+
+mspe_log      <- mean((test$log_hours - pred_log)^2)
+mspe_baseline <- mean((test$log_hours - mean(train$log_hours))^2)
+mse_train     <- mean(residuals(fit_full)^2)
+
+pred_hours <- expm1(pred_log)
+mspe_hours <- mean((test$hours_to_close - pred_hours)^2)
+
+data.frame(
+  metric = c("Train MSE (log)", "Test MSPE (log)", "Baseline MSPE (log)",
+             "Test MSPE (hours^2)", "Test RMSPE (hours)"),
+  value  = c(mse_train, mspe_log, mspe_baseline, mspe_hours, sqrt(mspe_hours))
+)
+
+# Out-of-sample R^2 on the log scale
+1 - mspe_log / mspe_baseline
+```
+
+On the test set, MSPE is `r round(mspe_log, 2)`, compared with `r round(mspe_baseline, 2)` for always predicting the training mean (baseline), so the out-of-sample R² is `r round(1 - mspe_log / mspe_baseline, 3)`. Comparing this with the in-sample R² (`r round(summary(fit_full)$r.squared, 3)`) shows whether the model overfits: values this close mean it does not. Training MSE (`r round(mse_train, 2)`) and test MSPE (`r round(mspe_log, 2)`) differ because the test set has only `r nrow(test)` cases, so one split is noisy.
+
+The hours-scale error is not a useful main metric: an RMSPE of `r round(sqrt(mspe_hours))` hours is driven by a handful of extremely slow cases that dominate the squared error on the raw scale. We therefore compare models on the log scale.
+
+### Log Transformation
+```{r}
+fit_raw  <- lm(hours_to_close ~ agency + service + neighborhood + police_district +
+                 source + time_of_day + weekday + distance_police + distance_fire,
+               data = train)
+pred_raw <- predict(fit_raw, newdata = test)
+
+# Compare on the hours scale (the only scale both models share)
+c(baseline_rmse = sqrt(mean((test$hours_to_close - mean(train$hours_to_close))^2)),
+  raw_model     = sqrt(mean((test$hours_to_close - pred_raw)^2)),
+  log_model     = sqrt(mspe_hours))
+
+par(mfrow = c(1, 2))
+qqnorm(residuals(fit_raw),  main = "Raw hours");        qqline(residuals(fit_raw))
+qqnorm(residuals(fit_full), main = "log(1 + hours)");   qqline(residuals(fit_full))
+par(mfrow = c(1, 1))
+```
+#### Why a log model?
+```{r}
+# The extreme cases driving RMSE
+sort(test$hours_to_close, decreasing = TRUE)[1:5]
+
+# Robust comparison on the hours scale
+mae  <- function(y, p) mean(abs(y - p))
+medae <- function(y, p) median(abs(y - p))
+
+data.frame(
+  model  = c("Baseline (train median)", "Raw-hours OLS", "Log model"),
+  MAE    = c(mae(test$hours_to_close, median(train$hours_to_close)),
+             mae(test$hours_to_close, pred_raw),
+             mae(test$hours_to_close, pred_hours)),
+  MedAE  = c(medae(test$hours_to_close, median(train$hours_to_close)),
+             medae(test$hours_to_close, pred_raw),
+             medae(test$hours_to_close, pred_hours))
+)
+
+# Error in "orders of magnitude": |log(pred+1) - log(actual+1)|
+y_t  <- test$hours_to_close
+e_base <- abs(log1p(median(train$hours_to_close)) - log1p(y_t))
+e_log  <- abs(pred_log - log1p(y_t))
+e_raw  <- abs(log1p(pmax(pred_raw, 0)) - log1p(y_t))
+
+data.frame(
+  model = c("Baseline (train median)", "Raw-hours OLS", "Log model"),
+  median_abs_log_error = c(median(e_base), median(e_raw), median(e_log)),
+  within_factor_2 = c(mean(e_base < log(2)), mean(e_raw < log(2)), mean(e_log < log(2)))
+)
+```
+Fitting raw hours by least squares performed worse than predicting the median (test median absolute error `r round(medae(test$hours_to_close, pred_raw))` vs. `r round(medae(test$hours_to_close, median(train$hours_to_close)))` hours), because a few very long cases dominate the mean. The log(1 + hours) model avoids this. On the hours scale it is about equal to the baseline (MAE `r round(mae(test$hours_to_close, pred_hours))` vs. `r round(mae(test$hours_to_close, median(train$hours_to_close)))`; median absolute error `r round(medae(test$hours_to_close, pred_hours), 1)` vs. `r round(medae(test$hours_to_close, median(train$hours_to_close)), 1)`), so we evaluate it on the log scale, where its out-of-sample R² is `r round(1 - mspe_log / mspe_baseline, 2)`.
+
+
+## Variable Selection 
+
+```{r}
+form <- log_hours ~ agency + service + neighborhood + police_district +
+  source + time_of_day + weekday + distance_police + distance_fire
+
+all_df <- rbind(train, test)
+x_all  <- model.matrix(form, data = all_df)[, -1]
+y_all  <- all_df$log_hours
+
+x_train <- x_all[seq_len(nrow(train)), ]
+x_test  <- x_all[-seq_len(nrow(train)), ]
+y_train <- train$log_hours
+y_test  <- test$log_hours
+
+# Lambda grid (smaller than the lab's, because the response is on the log scale)
+grid.lambda <- 10^seq(1, -5, length = 100)
+
+# Same CV folds for all three models
+set.seed(311)
+foldid <- sample(rep(1:10, length.out = nrow(x_train)))
+
+```
+
+### Ridge Regression 
+```{r}
+# Shrinkage path on the entire data set
+ridge.model <- glmnet(x_all, y_all, alpha = 0, lambda = grid.lambda)
+plot(ridge.model, xvar = "lambda")
+
+# Fit on the training data
+ridge.model.train <- glmnet(x_train, y_train, alpha = 0, lambda = grid.lambda)
+
+# Cross-validation on the training set to pick lambda
+cv.out.ridge <- cv.glmnet(x_train, y_train, alpha = 0,
+                          lambda = grid.lambda, foldid = foldid)
+plot(cv.out.ridge)
+best.lambda.ridge <- cv.out.ridge$lambda.min
+best.lambda.ridge
+abline(v = log(best.lambda.ridge), col = "blue", lwd = 2)
+
+# MSPE on the test set
+ridge.pred <- predict(ridge.model.train, s = best.lambda.ridge, newx = x_test)
+mspe.ridge <- mean((ridge.pred - y_test)^2)
+mspe.ridge
+
+# Final model on the entire data set with the chosen lambda
+final.model <- glmnet(x_all, y_all, alpha = 0, lambda = best.lambda.ridge)
+Coef.Ridge  <- as.matrix(coef(final.model))[, 1]
+
+```
+
+### Lasso 
+```{r}
+lasso.model <- glmnet(x_all, y_all, alpha = 1, lambda = grid.lambda)
+plot(lasso.model, xvar = "lambda")
+
+lasso.model.train <- glmnet(x_train, y_train, alpha = 1, lambda = grid.lambda)
+
+cv.out.lasso <- cv.glmnet(x_train, y_train, alpha = 1,
+                          lambda = grid.lambda, foldid = foldid)
+plot(cv.out.lasso)
+best.lambda.lasso <- cv.out.lasso$lambda.min
+best.lambda.lasso
+abline(v = log(best.lambda.lasso), col = "blue", lwd = 2)
+
+lasso.pred <- predict(lasso.model.train, s = best.lambda.lasso, newx = x_test)
+mspe.lasso <- mean((lasso.pred - y_test)^2)
+mspe.lasso
+
+final.model <- glmnet(x_all, y_all, alpha = 1, lambda = best.lambda.lasso)
+Coef.Lasso  <- as.matrix(coef(final.model))[, 1]
+sum(Coef.Lasso[-1] != 0)   # all-data fit only; selection uses the training-data fit (see comparison chunk)
+
+```
+
+### Elastic Net 
+```{r}
+EN.model <- glmnet(x_all, y_all, alpha = 0.5, lambda = grid.lambda)
+plot(EN.model, xvar = "lambda")
+
+EN.model.train <- glmnet(x_train, y_train, alpha = 0.5, lambda = grid.lambda)
+
+cv.out.EN <- cv.glmnet(x_train, y_train, alpha = 0.5,
+                       lambda = grid.lambda, foldid = foldid)
+plot(cv.out.EN)
+best.lambda.EN <- cv.out.EN$lambda.min
+best.lambda.EN
+abline(v = log(best.lambda.EN), col = "blue", lwd = 2)
+
+EN.pred <- predict(EN.model.train, s = best.lambda.EN, newx = x_test)
+mspe.EN <- mean((EN.pred - y_test)^2)
+mspe.EN
+
+final.model <- glmnet(x_all, y_all, alpha = 0.5, lambda = best.lambda.EN)
+Coef.EN     <- as.matrix(coef(final.model))[, 1]
+sum(Coef.EN[-1] != 0)
+
+```
+
+Comparison of the three models Let’s compare the coefficients of each of these three models and the MSPE of each.
+```{r}
+# Coefficients at the CV-chosen lambda, from the models fit on the TRAINING data
+# (the same fits used for the test MSPE, so counts, MSPE and selection all agree)
+Coef.Ridge.tr <- as.matrix(coef(ridge.model.train, s = best.lambda.ridge))[, 1]
+Coef.Lasso.tr <- as.matrix(coef(lasso.model.train, s = best.lambda.lasso))[, 1]
+Coef.EN.tr    <- as.matrix(coef(EN.model.train,    s = best.lambda.EN))[, 1]
+
+Coefficients <- data.frame(Ridge = Coef.Ridge.tr, Lasso = Coef.Lasso.tr,
+                           Elastic.Net = Coef.EN.tr)
+
+MSPE <- data.frame(OLS = mspe_log, Ridge = mspe.ridge,
+                   Lasso = mspe.lasso, Elastic.Net = mspe.EN)
+
+n_kept <- data.frame(Ridge = sum(Coef.Ridge.tr[-1] != 0),
+                     Lasso = sum(Coef.Lasso.tr[-1] != 0),
+                     Elastic.Net = sum(Coef.EN.tr[-1] != 0))
+
+MSPE
+n_kept
+
+# Predictors kept by the lasso, largest effects first
+Coefficients %>%
+  filter(Lasso != 0) %>%
+  arrange(desc(abs(Lasso)))
+
+```
+```{r}
+# MSE and R^2 on training and test data, for every model
+# (all models fit on the training data; test data never used for fitting)
+sst_train <- sum((y_train - mean(y_train))^2)
+sst_test  <- sum((y_test  - mean(y_test))^2)
+
+fit_stats <- function(pred_train, pred_test, k) {
+  pred_train <- as.numeric(pred_train)
+  pred_test  <- as.numeric(pred_test)
+  c(Predictors = k,
+    Train_MSE  = mean((y_train - pred_train)^2),
+    Train_R2   = 1 - sum((y_train - pred_train)^2) / sst_train,
+    Test_MSE   = mean((y_test - pred_test)^2),
+    Test_R2    = 1 - sum((y_test - pred_test)^2) / sst_test)
+}
+
+# Unshrunken OLS on the lasso-selected predictors
+selected_tmp <- names(Coef.Lasso.tr)[-1][Coef.Lasso.tr[-1] != 0]
+tr_sel <- data.frame(log_hours = y_train, x_train[, selected_tmp, drop = FALSE], check.names = FALSE)
+te_sel <- data.frame(log_hours = y_test,  x_test[,  selected_tmp, drop = FALSE], check.names = FALSE)
+fit_refit <- lm(log_hours ~ ., data = tr_sel)
+
+fit_table <- rbind(
+  "OLS (all predictors)" = fit_stats(fitted(fit_full), predict(fit_full, newdata = test),
+                                     length(coef(fit_full)) - 1),
+  "Ridge"       = fit_stats(predict(ridge.model.train, s = best.lambda.ridge, newx = x_train),
+                            predict(ridge.model.train, s = best.lambda.ridge, newx = x_test),
+                            n_kept$Ridge),
+  "Lasso"       = fit_stats(predict(lasso.model.train, s = best.lambda.lasso, newx = x_train),
+                            predict(lasso.model.train, s = best.lambda.lasso, newx = x_test),
+                            n_kept$Lasso),
+  "Elastic net" = fit_stats(predict(EN.model.train, s = best.lambda.EN, newx = x_train),
+                            predict(EN.model.train, s = best.lambda.EN, newx = x_test),
+                            n_kept$Elastic.Net),
+  "OLS refit on lasso-selected" = fit_stats(fitted(fit_refit), predict(fit_refit, newdata = te_sel),
+                                            length(selected_tmp))
+)
+
+knitr::kable(round(as.data.frame(fit_table), 3),
+             caption = "Fit on training and test data (log scale)")
+
+# Adjusted R^2 only makes sense for the unpenalized (OLS) models
+c(adj_R2_OLS_all = summary(fit_full)$adj.r.squared,
+  adj_R2_refit   = summary(fit_refit)$adj.r.squared)
+```
+
+```{r}
+# Train and test fit for OLS, Ridge, Lasso and Elastic net
+# (all fit on the training data, evaluated on train and on test)
+
+sst_train <- sum((y_train - mean(y_train))^2)
+
+fit_stats <- function(pred_train, pred_test) {
+  c(Train_MSE  = mean((y_train - pred_train)^2),
+    Train_R2   = 1 - sum((y_train - pred_train)^2) / sst_train,
+    Test_MSPE  = mean((y_test - pred_test)^2),
+    Test_R2    = 1 - mean((y_test - pred_test)^2) / mspe_baseline)
+}
+
+fit_table <- rbind(
+  OLS         = fit_stats(fitted(fit_full), predict(fit_full, newdata = test)),
+  Ridge       = fit_stats(predict(ridge.model.train, s = best.lambda.ridge, newx = x_train),
+                          predict(ridge.model.train, s = best.lambda.ridge, newx = x_test)),
+  Lasso       = fit_stats(predict(lasso.model.train, s = best.lambda.lasso, newx = x_train),
+                          predict(lasso.model.train, s = best.lambda.lasso, newx = x_test)),
+  Elastic.Net = fit_stats(predict(EN.model.train, s = best.lambda.EN, newx = x_train),
+                          predict(EN.model.train, s = best.lambda.EN, newx = x_test))
+)
+
+fit_table <- data.frame(fit_table,
+                        Predictors = c(ncol(x_train),
+                                       as.numeric(n_kept[1, c("Ridge", "Lasso", "Elastic.Net")])))
+round(fit_table, 3)
+```
+
+
+
+The table above compares OLS, ridge, lasso and elastic net on the same training and test data. If their test R² values differ only in the second or third decimal, the methods fit equally well, and the findings do not depend on the method: with one test split, small gaps are noise. The lasso is then preferred only because it keeps fewer predictors (`r n_kept$Lasso` of `r ncol(x_train)`) for about the same fit.
+
+```{r}
+# Predictors kept / dropped by the lasso fit on the TRAINING data only
+# (so the test set plays no role in choosing the predictors)
+selected <- names(Coef.Lasso.tr)[-1][Coef.Lasso.tr[-1] != 0]
+dropped  <- names(Coef.Lasso.tr)[-1][Coef.Lasso.tr[-1] == 0]
+c(n_kept_lasso = n_kept$Lasso, selected = length(selected), dropped = length(dropped))  # must agree
+length(selected); length(dropped)
+
+# Which dummy levels were dropped?
+dropped
+
+```
+```{r dropped-summary}
+# Which variables lost levels in the lasso? (count of dropped columns per variable)
+vars_all <- c("agency", "service", "neighborhood", "police_district", "source",
+              "time_of_day", "weekday", "distance_police", "distance_fire")
+var_of <- function(nm) vars_all[sapply(nm, function(z) which(startsWith(z, vars_all))[1])]
+data.frame(
+  variable = vars_all,
+  columns  = sapply(vars_all, function(v) sum(var_of(colnames(x_train)) == v)),
+  dropped  = sapply(vars_all, function(v) sum(var_of(dropped) == v)),
+  row.names = NULL
+)
+```
+
+*Interpretation:* the table shows which variables the lasso trimmed most. A dropped level is merged into its variable's reference category, so it only means that level is not distinguishable from the most common level once the other variables are accounted for. Variables that lose few or no columns (expected for agency and service) carry the most information about closure time.
+
+```{r}
+# Data frames with only the selected dummy columns
+train_sel <- data.frame(log_hours = y_train, x_train[, selected, drop = FALSE],
+                        check.names = FALSE)
+test_sel  <- data.frame(log_hours = y_test,  x_test[,  selected, drop = FALSE],
+                        check.names = FALSE)
+
+# OLS on the lasso-selected predictors (training data)
+fit_sel <- lm(log_hours ~ ., data = train_sel)
+summary(fit_sel)$r.squared
+summary(fit_sel)$adj.r.squared
+
+# Test MSPE of the refit
+mspe_sel <- mean((test_sel$log_hours - predict(fit_sel, newdata = test_sel))^2)
+
+data.frame(
+  model = c(paste0("OLS (all ", ncol(x_train), ")"),
+            paste0("Lasso (", length(selected), ", shrunken)"),
+            paste0("OLS refit on lasso ", length(selected))),
+  test_mspe = c(mspe_log, mspe.lasso, mspe_sel)
+)
+```
+
+## Checking Model’s Assumptions
+
+```{r}
+library(faraway)   # for halfnorm()
+
+n <- nrow(train_sel)
+p <- length(coef(fit_sel))   # selected predictors + intercept
+c(n = n, p = p)
+
+obs <- rownames(train_sel)   # case labels for the half-normal plots
+
+```
+
+**Every diagnostic chunk below uses `fit_sel`, the OLS model refit (on the training data) on the predictors the lasso kept.** `glmnet` does not return an `lm` object, so leverage, Cook's distance and similar measures are computed on this refit.
+
+##### Check for multicollinearity.
+```{r vif}
+# Generalized VIF (GVIF) for the full model. Compare GVIF^(1/(2*Df)) with sqrt(5) = 2.24
+# (equivalent to a VIF of 5). The raw GVIF is also shown because it is much larger
+# for service and agency, which overlap heavily.
+gv <- car::vif(fit_full)
+gv
+```
+
+*Interpretation:* if the adjusted column is below 2.24 for every variable but the raw GVIF of service and agency is huge, those two variables are nearly redundant (each service is handled mostly by one agency). Predictions are fine, but the individual agency and service coefficients should not be interpreted separately.
+
+##### Check the constant variance assumption for the errors.
+```{r}
+# residuals vs fitted
+plot(fitted(fit_sel), residuals(fit_sel),
+     xlab = "Fitted", ylab = "Residuals",
+     main = "Residuals vs Fitted", pch = 16, cex = .5, col = rgb(0, 0, 0, .3))
+abline(h = 0, col = "red")
+
+plot(fitted(fit_sel), sqrt(abs(residuals(fit_sel))),
+     xlab = "Fitted", ylab = expression(sqrt(abs(hat(epsilon)))),
+     pch = 16, cex = .5, col = rgb(0, 0, 0, .3))
+
+# regress sqrt(|residuals|) on fitted values
+var_fit <- lm(sqrt(abs(residuals(fit_sel))) ~ fitted(fit_sel))
+summary(var_fit)
+
+```
+
+Regressing the square root of the absolute residuals on the fitted values gave a slope of `r round(coef(var_fit)[2], 3)` (t = `r round(coef(summary(var_fit))[2, "t value"], 2)`, p `r ifelse(coef(summary(var_fit))[2, 4] < 2e-16, "< 2e-16", paste("=", signif(coef(summary(var_fit))[2, 4], 2)))`). A significant positive slope means the constant variance assumption is violated: the error spread increases as the fitted values increase. The effect is modest (R² = `r round(summary(var_fit)$r.squared, 3)`). Closure times have a floor near zero, so quickly closed cases (low fitted values) cannot have large errors, while slow cases can be far off. The log transform already removed most of the heteroscedasticity; what remains is this floor effect. Because of it, the final model uses HC3 robust standard errors. Point predictions are not affected.
+
+##### Check the normality assumption.
+```{r}
+qqnorm(residuals(fit_sel), ylab = "Residuals", main = "Normal Q-Q", pch = 16, cex = .5)
+qqline(residuals(fit_sel))
+
+hist(residuals(fit_sel), breaks = 50, xlab = "Residuals",
+     main = "Histogram of Residuals", col = "steelblue", border = "white")
+
+sw <- shapiro.test(residuals(fit_sel))   # valid for n <= 5000
+sw
+
+```
+The Shapiro-Wilk test rejects normality (W = `r round(sw$statistic, 3)`, p < 2.2e-16), but with this many cases it rejects for small departures, so the plots matter more. The Q-Q plot follows the line through the center but departs from it at the upper end, and the histogram is right-skewed with a long right tail: some cases take much longer to close than the model predicts. W is close to 1, so the departure is mild. Coefficient inference is approximately valid at this sample size, and the robust standard errors cover the variance problem. A symmetric prediction interval would be too narrow on the upper side.
+
+##### Check for large leverage points.
+```{r}
+hatv <- hatvalues(fit_sel)
+sum(hatv)                                  # equals p
+sum(hatv > 2 * p / n)                      # number above the 2p/n rule of thumb
+2 * p / n                                  # the cutoff itself
+head(sort(hatv, decreasing = TRUE), 10)    # the 10 largest leverages
+
+halfnorm(hatv, nlab = 5, labs = obs, ylab = "Leverages")
+
+```
+```{r diag-leverage-check}
+# What do the two highest-leverage cases have in common?
+top_h <- names(sort(hatv, decreasing = TRUE))[1:2]
+sel_cols <- colnames(train_sel)[-1]
+lapply(top_h, function(i) sel_cols[train_sel[i, -1] == 1])
+# How many training cases have each dummy of the first one?
+colSums(train_sel[, -1])[sel_cols[train_sel[top_h[1], -1] == 1]]
+```
+
+The leverages sum to p = `r round(sum(hatv))`, as expected. Using the 2p/n = `r round(2 * p / n, 3)` rule of thumb, `r sum(hatv > 2 * p / n)` cases (`r round(100 * mean(hatv > 2 * p / n), 1)`%) have high leverage, which is expected with `r p - 1` predictors, most of them category dummies. The largest leverage is `r round(max(hatv), 2)` (cases `r paste(top_h, collapse = " and ")`). *Check the output above: if these cases share a dummy that very few cases have, say that these are cases in a rare category; otherwise rewrite this sentence.*
+
+##### Check for outliers.
+```{r}
+stud <- rstudent(fit_sel)
+range(stud)
+
+# Bonferroni-corrected critical value
+alpha <- 0.05
+bonf <- qt(1 - alpha / (2 * n), n - p - 1)
+bonf
+sum(abs(stud) > bonf)
+stud[abs(stud) > bonf]
+
+```
+The studentized residuals range from `r round(min(stud), 2)` to `r round(max(stud), 2)`, and `r ifelse(sum(abs(stud) > bonf) == 0, "none exceeds", paste(sum(abs(stud) > bonf), "exceed"))` the Bonferroni-corrected critical value of `r round(bonf, 2)` (alpha = 0.05, n = `r n`), so there `r ifelse(sum(abs(stud) > bonf) == 0, "are no outliers", "are outliers")`. The most extreme residual is on the `r ifelse(max(stud) > abs(min(stud)), "slow", "fast")` side, consistent with the right skew seen in the normality check.
+
+##### Check for influential points.
+```{r}
+cook <- cooks.distance(fit_sel)
+halfnorm(cook, nlab = 3, labs = obs, ylab = "Cook's distance")
+plot(fit_sel, which = 4)    # Cook's distance bar plot
+plot(fit_sel, which = 5)    # residuals vs leverage
+
+cook[which.max(cook)]
+sum(cook > 4 / n)           # common cutoff
+sum(cook > 1)               # any truly large ones?
+
+# DFFITS: the usual cutoff is 2*sqrt(p/n)
+dff <- dffits(fit_sel)
+sum(abs(dff) > 2 * sqrt(p / n))
+
+# Refit without the most influential case and compare the biggest changes
+fit_i <- lm(log_hours ~ ., data = train_sel, subset = (cook < max(cook)))
+cmp <- cbind(full = coef(fit_sel), without = coef(fit_i))
+cmp <- cbind(cmp, change = cmp[, "without"] - cmp[, "full"])
+head(cmp[order(-abs(cmp[, "change"])), ], 10)
+```
+The largest Cook's distance is `r round(max(cook), 3)` (case `r names(which.max(cook))`), far below 1, so no single case is influential. Although `r sum(cook > 4 / n)` cases exceed the 4/n rule of thumb, this cutoff is loose when p = `r p`. Refitting without the most influential case changes the coefficients listed above only slightly. *If two coefficients change by equal and opposite amounts, say so: it points to near-collinearity between those categories, not to a bad data point.*
+
+##### Check the structure of the relationship between the predictors and the response.
+```{r}
+
+# Most predictors are 0/1 dummies, so added-variable and partial residual plots
+# for each predictor would only show two vertical stripes. Instead, look for
+# structure the model is MISSING, using variables that are not in it.
+d <- data.frame(res  = residuals(fit_sel),
+                hour = hour(train$opened),
+                lat  = train$latitude,
+                long = train$longitude)
+
+par(mfrow = c(1, 3))
+for (v in c("hour", "lat", "long")) {
+  plot(d[[v]], d$res, pch = 16, cex = .4, col = rgb(0, 0, 0, .25),
+       xlab = v, ylab = "Residuals", main = paste("Residuals vs", v))
+  lines(lowess(d[[v]], d$res), col = "blue", lwd = 2)
+  abline(h = 0, col = "red")
+}
+par(mfrow = c(1, 1))
+
+# Does adding hour, lat and long explain any remaining variation?
+st <- anova(lm(res ~ 1, data = d), lm(res ~ hour + lat + long, data = d))
+st
+
+# If the lasso kept a distance variable, check it directly (it is continuous)
+for (v in intersect(c("distance_police", "distance_fire"), selected)) {
+  plot(train[[v]], residuals(fit_sel), pch = 16, cex = .4,
+       col = rgb(0, 0, 0, .25), xlab = v, ylab = "Residuals",
+       main = paste("Residuals vs", v))
+  lines(lowess(train[[v]], residuals(fit_sel)), col = "blue", lwd = 2)
+  abline(h = 0, col = "red")
+}
+
+```
+Residuals plotted against variables not in the model (hour of day, latitude, longitude) are checked for pattern, and an F-test asks whether adding them jointly explains any remaining variation (F = `r round(st$F[2], 3)`, p = `r round(st$"Pr(>F)"[2], 3)`). A large p-value and flat lowess lines mean there is no evidence of missing structure. Because almost all predictors are 0/1 indicators, added-variable and partial residual plots would not be informative.
+
+
+## Final Model
+
+```{r}
+all_sel <- data.frame(log_hours = y_all, x_all[, selected, drop = FALSE],
+                      check.names = FALSE)
+fit_final <- lm(log_hours ~ ., data = all_sel)
+
+c(n = nrow(all_sel),
+  R2 = summary(fit_final)$r.squared,
+  adjR2 = summary(fit_final)$adj.r.squared,
+  sigma = summary(fit_final)$sigma)
+
+# Robust (HC3) standard errors
+
+rob <- coeftest(fit_final, vcov = vcovHC(fit_final, type = "HC3"))
+
+final_tab <- data.frame(term = rownames(rob), estimate = rob[, 1],
+                        robust_se = rob[, 2], p_value = rob[, 4],
+                        pct_change = 100 * (exp(rob[, 1]) - 1),
+                        row.names = NULL) %>%
+  filter(term != "(Intercept)")
+
+# 15 most significant effects
+final_tab %>% arrange(p_value) %>% head(15)
+
+# Largest effects by size
+final_tab %>% arrange(desc(abs(estimate))) %>% head(15)
+
+```
+
+```{r}
+# Reference level (the most common one) of each factor
+sapply(select(model_df, where(is.factor)), function(f) levels(f)[1])
+
+# Cases behind the 12 largest effects (lm puts backticks around names with spaces)
+final_tab$term <- gsub("`", "", final_tab$term)
+top_terms <- final_tab %>% arrange(desc(abs(estimate))) %>% head(12) %>% pull(term)
+data.frame(term = top_terms,
+           n_cases = colSums(all_sel[, top_terms, drop = FALSE]))
+# Do the Unknown dummies overlap exactly?
+if (all(c("neighborhoodUnknown", "police_districtUnknown") %in% colnames(all_sel))) {
+  print(table(neighborhoodUnknown    = all_sel[["neighborhoodUnknown"]],
+              police_districtUnknown = all_sel[["police_districtUnknown"]]))
+}
+```
+
+```{r}
+
+# 1. Clean term names (lm adds backticks around names with spaces)
+counts <- colSums(all_sel[, -1])   # cases per dummy column (distance columns will be sums of km, ignored below)
+
+plot_tab <- final_tab %>%
+  mutate(
+    term    = gsub("`", "", term),
+    n_cases = ifelse(grepl("^distance", term), NA, counts[term]),
+    mult    = exp(estimate),
+    lo      = exp(estimate - 1.96 * robust_se),
+    hi      = exp(estimate + 1.96 * robust_se)
+  )
+
+# 2. Keep terms with at least 20 cases, then the 10 largest effects
+top <- plot_tab %>%
+  filter(is.na(n_cases) | n_cases >= 20) %>%
+  arrange(desc(abs(estimate))) %>%
+  head(10) %>%
+  mutate(label = ifelse(is.na(n_cases), term, paste0(term, " (n=", n_cases, ")")),
+         label = sub("^(agency|service|neighborhood|police_district|source)", "\\1: ", label))
+
+# 3. Plot
+ggplot(top, aes(mult, reorder(label, mult))) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "grey40") +
+  geom_pointrange(aes(xmin = lo, xmax = hi), color = col_main) +
+  scale_x_log10(breaks = c(0.1, 0.25, 0.5, 1, 2, 5, 10, 25),
+                labels = c("0.1x", "0.25x", "0.5x", "1x", "2x", "5x", "10x", "25x")) +
+  labs(title = "Agency queues have the largest effects on closure time",
+       subtitle = "Times as long as the reference level, with 95% robust confidence intervals",
+       x = "Closure time relative to reference level (log scale)", y = NULL)
+
+ggsave("coef_plot.png", width = 9, height = 5.5, dpi = 200)
+
+```
+
+
+
+**Which variables matter as groups.** The lasso selects individual dummy levels, so we also test each variable as a whole in the full model.
+
+```{r factor-importance}
+fit_all <- lm(log_hours ~ agency + service + neighborhood + police_district +
+                source + time_of_day + weekday + distance_police + distance_fire,
+              data = model_df)
+
+# F-test for removing each variable as a whole
+drop1(fit_all, test = "F")
+
+# Adjusted R^2 lost when each variable is removed
+vars <- c("agency", "service", "neighborhood", "police_district", "source",
+          "time_of_day", "weekday", "distance_police", "distance_fire")
+base <- summary(fit_all)$adj.r.squared
+importance <- sapply(vars, function(v)
+  base - summary(lm(reformulate(setdiff(vars, v), "log_hours"), data = model_df))$adj.r.squared)
+imp <- data.frame(variable = names(importance), adj_R2_lost = as.numeric(importance))
+imp[order(-imp$adj_R2_lost), ]
+
+# Agency and service overlap, so also show the loss from removing BOTH
+base - summary(lm(reformulate(setdiff(vars, c("agency", "service")), "log_hours"),
+                  data = model_df))$adj.r.squared
+
+ggplot(imp, aes(adj_R2_lost, reorder(variable, adj_R2_lost))) +
+  geom_col(fill = col_main) +
+  labs(title = "Which variables explain closure time?",
+       subtitle = "Adjusted R-squared lost when each variable is removed",
+       x = "Adjusted R-squared lost", y = NULL)
+```
+
+**Final model: interpretation**
+
+The final model is fit on all `r nrow(all_sel)` cases with `r length(selected)` predictors. R² is `r round(summary(fit_final)$r.squared, 3)` (adjusted `r round(summary(fit_final)$adj.r.squared, 3)`) and the residual standard error is `r round(summary(fit_final)$sigma, 2)` on the log scale.
+
+Every estimate is relative to the most common level of its factor (the reference levels are printed above), on the log(1 + hours) scale. A coefficient *b* means closure takes about e^b times as long: *b* = 1 is about 2.7 times as long, and *b* = -1 is about 63% shorter.
+
+```{r final-effects}
+# Largest effects with multipliers, robust CIs and case counts (copy into the text)
+effects_tab <- final_tab %>%
+  mutate(n_cases = ifelse(grepl("^distance", term), NA, counts[term]),
+         multiplier = round(exp(estimate), 2),
+         ci_low  = round(exp(estimate - 1.96 * robust_se), 2),
+         ci_high = round(exp(estimate + 1.96 * robust_se), 2)) %>%
+  filter(is.na(n_cases) | n_cases >= 20) %>%
+  arrange(desc(abs(estimate))) %>%
+  select(term, multiplier, ci_low, ci_high, n_cases, p_value)
+head(effects_tab, 12)
+```
+
+*What drives closure time (write from the tables above):* name the largest slow and fast effects with their multipliers and case counts, state the reference level each is compared with, and say which variables carry the most explanatory power in the factor-importance table. Report the distance variables if the lasso kept them (their effect is a factor of e^b per extra kilometer). Because service and agency overlap, describe their effects as associations and avoid separating an agency from its main service.
+
+## 3. Discussion
+
+**Were our hypotheses correct?** *(Answer each one from the results: request type and agency, location, time of day, season. For season, say it could not be tested if the date range is short.)*
+
+**What do the results tell us?** Closure time is associated mainly with which agency and service handle a request. The model explains about `r round(100 * summary(fit_final)$r.squared)`% of the variation in log closure time, so most of the variation is case-specific and not captured by these predictors.
+
+**Limitations.**
+
+- The data are the first 5,000 records returned by the API, not a random sample of all 311 cases.
+- Only closed cases are included, so very slow cases still open are missing, which biases closure times downward.
+- Effects are associations, not causes. Agencies and services handle different kinds of work.
+- Variable selection and estimation used the same data, so p-values are descriptive; standard errors are HC3 robust because the error variance is not constant.
+- Small categories give unstable coefficients, so we report case counts.
+- The model describes typical closure speed in relative terms; on the raw hours scale it does not beat the median baseline.
+
+**What more could we do?** Use more than 5,000 records (several years would allow testing season); include still-open cases with survival analysis; fit separate models for the largest agencies; add request text, weather or staffing data; and use cross-validation on the full pipeline instead of one train/test split.
